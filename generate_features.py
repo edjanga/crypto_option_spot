@@ -1,6 +1,6 @@
 import argparse
 import os
-import sqlite3
+import shutil
 from constants import *
 import polars as pl
 import pandas as pd
@@ -40,12 +40,32 @@ def complete_grid(bars: pl.DataFrame, freq: str) -> pl.DataFrame:
         ['underlying_name', 'timestamp'])
 
 
-def to_long(frame: pl.DataFrame, freq: str) -> pd.DataFrame:
+def with_lag_and_freq(frame: pl.DataFrame, freq: str) -> pl.DataFrame:
+    """Adds the lag of every feature (its suffix, or 'contemporaneous') and the sampling frequency."""
+    labels = {f: lag_label(f) for f in frame['features'].unique().to_list()}
+    return frame.with_columns(pl.col('features').replace_strict(labels, return_dtype=pl.String).alias('lag'),
+                              pl.lit(freq).alias('freq'))
+
+
+def to_long(frame: pl.DataFrame, freq: str) -> pl.DataFrame:
     out = frame.unpivot(index=['underlying_name', 'timestamp'], variable_name='features',
                         value_name='features_values')
-    out = out.with_columns(pl.col('features').map_elements(lag_label, return_dtype=pl.String).alias('lag'),
-                           pl.lit(freq).alias('freq'))
-    return out.to_pandas()
+    return with_lag_and_freq(out.with_columns(pl.col('features_values').cast(pl.Float64)), freq)
+
+
+def utc(frame: pl.DataFrame) -> pl.DataFrame:
+    """Timestamps as UTC microseconds, the dtype of the Parquet files read by the other scripts."""
+    ts = pl.col('timestamp')
+    zone = frame.schema['timestamp'].time_zone
+    ts = ts.dt.replace_time_zone('UTC') if zone is None else ts.dt.convert_time_zone('UTC')
+    return frame.with_columns(ts.dt.cast_time_unit('us'))
+
+
+def write_parquet(frame: pl.DataFrame, path: str) -> None:
+    """Writes through a temporary file renamed at the end, so that an interrupted run never leaves a partial file."""
+    tmp = f'{path}.tmp'
+    frame.write_parquet(tmp)
+    os.replace(tmp, path)
 
 
 if __name__ == '__main__':
@@ -57,16 +77,15 @@ if __name__ == '__main__':
                         default=BASE_FEATURE_FREQ)
     parser.add_argument('--options', type=int,
                         help='Tag indicating whether options dynamics are included in the models', default=0)
-    parser.add_argument('--target_path', type=str, help='Directory where database is located',
-                        default='../data_centre')
+    parser.add_argument('--target_path', type=str, default='../data_centre',
+                        help='Data directory. The features are written directly to <target_path>/spot_features.parquet '
+                             'and <target_path>/option_features.parquet (no SQLite database or CSV export: SQLite '
+                             'on a network file system fails with "disk I/O error" on tables of this size).')
     parser.add_argument('--extended', type=int, default=0,
                         help='1: also build the additional features of the robustness checks (Q_3, Q_11, Q_12, Q_14, '
                              'Q_15, Q_16, Q_19, Q_65), used by generate_results.py --feature_set extended.')
     args = parser.parse_args()
     print(f'[Generation]: Features {args} generation process has started..............................................')
-    db_connect = sqlite3.connect(database=f'{args.target_path}/crypto_option_spot.db', check_same_thread=False,
-                                 timeout=30)
-    db_connect.execute('PRAGMA journal_mode=WAL;')
     feature_builder = FeatureBuilder()
     extended = bool(args.extended)
     start, end = pd.Timestamp(args.start_date), pd.Timestamp(args.end_date)
@@ -116,11 +135,13 @@ if __name__ == '__main__':
         both = features_spot.filter(shared)
         both = pl.concat([both.with_columns(pl.lit(t).alias('target')) for t in ['returns', 'RV']])
         features_spot = pl.concat([own, both])
-        spot = targets.join(features_spot, on=['target', 'underlying_name', 'timestamp']).to_pandas()
-        spot['lag'] = [lag_label(feature) for feature in spot.features]
-        spot['freq'] = args.freq
-        spot.to_sql(name='spot_features', con=db_connect, index=False, if_exists='append', chunksize=100_000)
-        print(f'[Insertion]: Spot features have been inserted into the database.')
+        spot = targets.join(features_spot, on=['target', 'underlying_name', 'timestamp'])
+        spot = with_lag_and_freq(spot.with_columns(pl.col('features_values').cast(pl.Float64),
+                                                   pl.col('target_values').cast(pl.Float64)), args.freq)
+        spot = utc(spot).select(['underlying_name', 'timestamp', 'target', 'target_values', 'features',
+                                 'features_values', 'lag', 'freq'])
+        write_parquet(spot, f'{args.target_path}/spot_features.parquet')
+        print(f'[Insertion]: {spot.height:,} spot feature rows written to {args.target_path}/spot_features.parquet.')
     ####################################################################################################################
     ## Options market based features
     ####################################################################################################################
@@ -128,6 +149,10 @@ if __name__ == '__main__':
         date_interval = pd.date_range(start=args.start_date, end=end - pd.Timedelta(days=1), freq='30D',
                                       inclusive='both')
         lagged = ['gex', 'vax', 'vex', 'vox', 'pcr', 'spread_call', 'spread_put']
+        # one Parquet file per pair, combined into option_features.parquet at the end
+        parts = f'{args.target_path}/option_features_parts'
+        shutil.rmtree(parts, ignore_errors=True)
+        os.makedirs(parts)
         for symbol in SYMBOLS:
             print(f'[Insertion]: Process to generate option features for {symbol} has started.........................')
             carry = None                    # last snapshot of every contract of the previous 30 days
@@ -225,6 +250,10 @@ if __name__ == '__main__':
                                and lag_label(c) == 'contemporaneous']
             bars = bars.sort(['underlying_name', 'timestamp']).with_columns(
                 [pl.col(c).shift().over('underlying_name') for c in contemporaneous])
-            to_long(bars, args.freq).to_sql(name='option_features', con=db_connect, if_exists='append', index=False,
-                                            chunksize=10_000)
-            print(f'[Insertion]: Option features for {symbol} have been inserted into the database.')
+            write_parquet(utc(to_long(bars, args.freq)), f'{parts}/{symbol}.parquet')
+            print(f'[Insertion]: Option features for {symbol} written to {parts}/{symbol}.parquet.')
+        out = f'{args.target_path}/option_features.parquet'
+        pl.scan_parquet(f'{parts}/*.parquet').sink_parquet(f'{out}.tmp')
+        os.replace(f'{out}.tmp', out)
+        shutil.rmtree(parts, ignore_errors=True)
+        print(f'[Insertion]: Option features written to {out}.')
