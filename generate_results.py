@@ -8,25 +8,20 @@ from constants import *
 import lightgbm as lgb
 from sklearn.neural_network import MLPRegressor
 from sklearn.preprocessing import StandardScaler
-from sklearn.pipeline import make_pipeline
 from sklearn.linear_model import LinearRegression
 import copy
-import warnings
 from tqdm.auto import tqdm
 from tqdm_joblib import tqdm_joblib
 import random
 from constants import EARLY_STOPPING_PATIENCE
-from typing import Dict
 from generate_mase_best_models import select_best_models
 from model.lab import market_rv, volatility_regimes
 import os
+import argparse
+import re
 os.environ.setdefault('KMP_DUPLICATE_LIB_OK', 'TRUE')
 contemporanous_features = {'returns': ['m2', 'm3', 'm4', 'm5', 'm6'], 'RV': []}
 regression_dd = {'ml': ['LGBMRegressor'], 'dl': ['MLPRegressor']}
-# benchmarks (Q_23, Q_61), fitted on the same windows, timestamps and horizons as the models, market 0 only:
-# zero-return forecast; HAR-RV and log-HAR-RV (OLS of the horizon RV on the previous day's, week's and month's mean
-# 15-minute RV, direct per horizon; the log model is retransformed with Duan's smearing factor, so that it forecasts
-# a conditional mean); EWMA (RiskMetrics daily decay 0.94 on the 15-minute RV, scaled to the horizon)
 BENCHMARKS = {'returns': ['zero'], 'RV': ['har', 'loghar', 'ewma']}
 HAR_COLUMNS = ['RV_1D', 'RV_1W', 'RV_1M']
 EWMA_DAILY_DECAY = .94
@@ -36,7 +31,6 @@ D_LIST = ['1D', '1W', '1M']
 TARGET_LIST = ['RV', 'returns']
 REPORT_FREQS = ['15min', '30min', '1h']
 FILTERED_COLUMNS = {'RV': r"^RV_(?:\d+min|1h|1D|1W|1M)$", 'returns': r"^m\d+_(?:\d+min|1h|1D|1W|1M)$",}
-# --feature_set extended: X^S also gets the additional underlying-market features (Q_19)
 EXTENDED_SPOT_COLUMNS = r"^(?:" + "|".join(EXTENDED_SPOT_PREFIXES) + r").*(?:\d+min|1h|1D|1W|1M)$"
 FEATURE_SET = 'paper'                               # set from --feature_set in __main__ and in the workers
 MLP_HIDDEN_LAYERS = (64, 32)
@@ -125,9 +119,6 @@ def load_main_features(args, target: str, drop_group: str = None) -> pl.DataFram
     if drop_group is not None:
         main = main.drop([c for c in main.columns if c.startswith(FEATURE_GROUPS[drop_group])])
     feature_columns = [c for c in main.columns if c not in ('underlying_name', 'timestamp', target)]
-    # complete 15-minute grid: a bar without prices adds nothing to the return or the RV of a window (the 5-minute
-    # return spanning a short gap is in the next bar), so its target is 0, flagged by _observed; the horizon target
-    # is kept when at least TARGET_MIN_COVERAGE of its bars are observed
     dtype = main.schema['timestamp']
     grid = pl.concat([pl.DataFrame({'underlying_name': name, 'timestamp': pl.datetime_range(
         g['timestamp'].min(), g['timestamp'].max(), interval=BASE_FREQ.replace('min', 'm'), eager=True,
