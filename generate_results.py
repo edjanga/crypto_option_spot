@@ -1420,24 +1420,37 @@ import lightgbm as lgb
 from sklearn.neural_network import MLPRegressor
 from sklearn.preprocessing import StandardScaler
 from sklearn.pipeline import make_pipeline
-from sklearn.compose import TransformedTargetRegressor
+from sklearn.linear_model import LinearRegression
+import copy
+import warnings
 from tqdm.auto import tqdm
 from tqdm_joblib import tqdm_joblib
 import random
 from constants import EARLY_STOPPING_PATIENCE
 from typing import Dict
 from generate_mase_best_models import select_best_models
+from model.lab import market_rv, volatility_regimes
 contemporanous_features = {'returns': ['m2', 'm3', 'm4', 'm5', 'm6'], 'RV': []}
 regression_dd = {'ml': ['LGBMRegressor'], 'dl': ['MLPRegressor']}
-model_names = {**model_names, 'MLPRegressor': 'mlp'}
+# benchmarks (Q_23, Q_61), fitted on the same windows, timestamps and horizons as the models, market 0 only:
+# zero-return forecast; HAR-RV and log-HAR-RV (OLS of the horizon RV on the previous day's, week's and month's mean
+# 15-minute RV, direct per horizon; the log model is retransformed with Duan's smearing factor, so that it forecasts
+# a conditional mean); EWMA (RiskMetrics daily decay 0.94 on the 15-minute RV, scaled to the horizon)
+BENCHMARKS = {'returns': ['zero'], 'RV': ['har', 'loghar', 'ewma']}
+HAR_COLUMNS = ['RV_1D', 'RV_1W', 'RV_1M']
+EWMA_DAILY_DECAY = .94
+model_names = {**model_names, 'MLPRegressor': 'mlp', 'zero': 'zero', 'har': 'har', 'loghar': 'loghar', 'ewma': 'ewma'}
 rng = random.Random(123)
 D_LIST = ['1D', '1W', '1M']
 TARGET_LIST = ['RV', 'returns']
 REPORT_FREQS = ['15min', '30min', '1h']
 FILTERED_COLUMNS = {'RV': r"^RV_(?:\d+min|1h|1D|1W|1M)$", 'returns': r"^m\d+_(?:\d+min|1h|1D|1W|1M)$",}
+# --feature_set extended: X^S also gets the additional underlying-market features (Q_19)
+EXTENDED_SPOT_COLUMNS = r"^(?:" + "|".join(EXTENDED_SPOT_PREFIXES) + r").*(?:\d+min|1h|1D|1W|1M)$"
+FEATURE_SET = 'paper'                               # set from --feature_set in __main__ and in the workers
 MLP_HIDDEN_LAYERS = (64, 32)
 MLP_LEARNING_RATE = 1e-3
-MLP_VALIDATION_FRACTION = 0.1
+MLP_VALIDATION_FRACTION = 0.1                       # the last 10% of the training window, after a purge of D (Q_21)
 MLP_SEED = 123
 FEAT_IMP_N_ITER = 5
 FEAT_IMP_TOP = 5                                    # features per row of the feature-importance table
@@ -1446,6 +1459,8 @@ TABLE_PAIRS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT']   # pairs (rows) of t
 BASE_FREQ = '15min'
 MASE_FROM_FORECAST_ERROR = True
 EMBARGO_TRAINING = True
+TARGET_MIN_COVERAGE = .9                            # share of observed 15-minute bars needed in a horizon target
+FI_METHODS = ('permutation', 'gaussian')            # permutation: block (circular) permutation per pair (Q_31)
 
 
 def embargo_days(D: str) -> int:
@@ -1483,18 +1498,168 @@ def check_base_grid(main_features_base: pl.DataFrame) -> None:
 
 
 def filter_market_features(features: pl.DataFrame, target: str, market: int) -> pl.DataFrame:
+    """X^S (market 0): the lags of the target's own realized measures (plus the additional underlying features with
+    --feature_set extended); X^(S,O) (market 1): every feature. Columns starting with '_' (benchmark inputs) are kept
+    in both and never used as model features."""
     if market != 0:
         return features
-    return features.select(pl.col('underlying_name'), pl.col('timestamp'), pl.col(target),
-                           pl.col(FILTERED_COLUMNS[target]))
+    patterns = [FILTERED_COLUMNS[target]] + ([EXTENDED_SPOT_COLUMNS] if FEATURE_SET == 'extended' else [])
+    keep = [c for c in features.columns if any(re.match(p, c) for p in patterns) or c.startswith('_')]
+    return features.select(['underlying_name', 'timestamp', target] + keep)
+
+
+def load_main_features(args, target: str, drop_group: str = None) -> pl.DataFrame:
+    """Spot and option features of every pair on the 15-minute grid, with the 15-minute target. Features are
+    forward-filled (past values only); the target never is: a bar without a realized value stays missing.
+    feature_set 'paper' keeps the features of the paper, 'extended' adds the robustness features; drop_group removes
+    one option feature group (Q_35)."""
+    features = pl.scan_parquet(f'{args.target_path}/spot_features.parquet').filter(
+        (pl.col('target') == target) & pl.col('underlying_name').is_in(SYMBOLS)
+        & (pl.col('freq') == BASE_FREQ)).collect()
+    features = features.with_columns([pl.col('features_values').cast(pl.Float32, strict=False)])
+    features = features.pivot(values='features_values',
+                              index=['underlying_name', 'timestamp', 'target', 'target_values'], on='features',
+                              aggregate_function='first')
+    features = features.drop('target').with_columns(pl.col('target_values').alias(target)).drop('target_values')
+    features = features.unique(maintain_order=True)
+    options_features = pl.scan_parquet(f'{args.target_path}/option_features.parquet').filter(
+        pl.col('underlying_name').is_in(SYMBOLS) & (pl.col('freq') == BASE_FREQ)).collect()
+    options_features = options_features.with_columns([pl.col('features_values').cast(pl.Float32, strict=False)])
+    options_features = options_features.pivot(values='features_values', index=['underlying_name', 'timestamp'],
+                                              on='features', aggregate_function='first')
+    main = features.join(options_features, on=['underlying_name', 'timestamp'], how='left')
+    if FEATURE_SET == 'paper':
+        extra = [c for c in main.columns if c.startswith(EXTENDED_OPTION_PREFIXES + EXTENDED_SPOT_PREFIXES)]
+        main = main.drop(extra)
+    if drop_group is not None:
+        main = main.drop([c for c in main.columns if c.startswith(FEATURE_GROUPS[drop_group])])
+    feature_columns = [c for c in main.columns if c not in ('underlying_name', 'timestamp', target)]
+    # complete 15-minute grid: a bar without prices adds nothing to the return or the RV of a window (the 5-minute
+    # return spanning a short gap is in the next bar), so its target is 0, flagged by _observed; the horizon target
+    # is kept when at least TARGET_MIN_COVERAGE of its bars are observed
+    dtype = main.schema['timestamp']
+    grid = pl.concat([pl.DataFrame({'underlying_name': name, 'timestamp': pl.datetime_range(
+        g['timestamp'].min(), g['timestamp'].max(), interval=BASE_FREQ.replace('min', 'm'), eager=True,
+        time_unit=dtype.time_unit, time_zone=dtype.time_zone)}) for (name,), g in main.group_by(['underlying_name'])])
+    main = grid.join(main, on=['underlying_name', 'timestamp'], how='left')
+    main = main.with_columns(pl.col(target).is_not_null().cast(pl.Int32).alias('_observed'),
+                             pl.col(target).fill_null(0.))
+    main = main.sort(['underlying_name', 'timestamp']).with_columns(
+        [pl.col(c).forward_fill().over('underlying_name') for c in feature_columns])
+    if target == 'RV' and 'RV_15min' in main.columns:
+        # EWMA benchmark input: EWMA of the previous bars' RV (RV_15min is the previous bar's RV: no look-ahead)
+        alpha = 1 - EWMA_DAILY_DECAY ** (1 / (pd.to_timedelta('1D') / pd.to_timedelta(BASE_FREQ)))
+        main = main.with_columns(pl.col('RV_15min').ewm_mean(alpha=alpha, adjust=False, ignore_nulls=True)
+                                 .over('underlying_name').alias('_ewma_RV'))
+    main = main.with_columns(pl.col('timestamp').dt.replace_time_zone(None))
+    check_base_grid(main)
+    return main
+
+
+def horizon_target(main: pl.DataFrame, target: str, n_heads_agg: int) -> pl.DataFrame:
+    """Target over the next D (the n_heads_agg 15-minute bars from t on): their sum, missing when fewer than
+    TARGET_MIN_COVERAGE of them are observed."""
+    window = lambda column: pl.col(column).rolling_sum(window_size=n_heads_agg, min_samples=n_heads_agg) \
+        .shift(-(n_heads_agg - 1)).over('underlying_name')
+    out = main.sort(['underlying_name', 'timestamp']).with_columns(
+        pl.when(window('_observed') >= TARGET_MIN_COVERAGE * n_heads_agg).then(window(target)).otherwise(None)
+        .alias(target))
+    return out.drop('_observed')
+
+
+def regimes_frame(args) -> pd.DataFrame:
+    """Volatility regime of every bar of every reporting frequency (columns timestamp (UTC), volatility_regime,
+    freq), restricted to [start_date, end_date): --regime_method full (the paper, ex post) or trailing (Q_28),
+    --regime_measure raw (the paper), logz or btc (Q_29)."""
+    market = market_rv(f'{args.target_path}/spot_features.parquet', SYMBOLS, args.regime_measure)
+    market.index = pd.to_datetime(market.index, utc=True)
+    regimes = volatility_regimes(market, REPORT_FREQS, args.regime_method)
+    days = regimes['timestamp'].dt.date
+    keep = (days >= pd.to_datetime(args.start_date).date()) & (days < pd.to_datetime(args.end_date).date())
+    return regimes.loc[keep].reset_index(drop=True)
+
+
+class ConstantModel:
+    """Zero-return benchmark."""
+    def predict(self, X):
+        return np.zeros(len(X))
+
+
+class HARModel:
+    """HAR-RV / log-HAR-RV, direct for one horizon; log: exp of the fitted log RV times the smearing factor."""
+    def __init__(self, log: bool):
+        self.log, self.ols, self.smearing = log, LinearRegression(), 1.
+
+    def _inputs(self, X):
+        X = np.asarray(X, dtype=float)
+        return np.log(np.clip(X, 1e-12, None)) if self.log else X
+
+    def fit(self, X, y):
+        X, y = self._inputs(X), np.asarray(y, dtype=float)
+        ok = np.isfinite(X).all(axis=1) & np.isfinite(y) & ((y > 0) if self.log else True)
+        target = np.log(y[ok]) if self.log else y[ok]
+        self.ols.fit(X[ok], target)
+        if self.log:
+            self.smearing = float(np.mean(np.exp(target - self.ols.predict(X[ok]))))
+        return self
+
+    def predict(self, X):
+        prediction = self.ols.predict(self._inputs(X))
+        return np.exp(prediction) * self.smearing if self.log else prediction
+
+
+class EWMAModel:
+    """EWMA benchmark: forecast RV over D = EWMA of the 15-minute RV times the number of 15-minute bars in D."""
+    def __init__(self, n_bars_horizon: int):
+        self.n_bars_horizon = n_bars_horizon
+
+    def predict(self, X):
+        return np.asarray(X, dtype=float)[:, 0] * self.n_bars_horizon
+
+
+class ChronologicalMLP:
+    """MLP with early stopping on a chronological validation block (Q_21): the last MLP_VALIDATION_FRACTION of the
+    training timestamps, separated from the fitting rows by a purge of D days so that no target window overlaps
+    both. Features and target are standardized on the fitting rows; the weights of the epoch with the lowest
+    validation MSE are kept."""
+    def __init__(self, purge: pd.Timedelta):
+        self.purge = purge
+
+    def fit(self, X: np.ndarray, y: np.ndarray, ds: np.ndarray):
+        ds = pd.to_datetime(ds)
+        cut = ds.sort_values()[int(len(ds) * (1 - MLP_VALIDATION_FRACTION))]
+        fit_rows, valid_rows = np.asarray(ds < cut - self.purge), np.asarray(ds >= cut)
+        if fit_rows.sum() < 100 or valid_rows.sum() < 10:              # too short: no purge
+            fit_rows, valid_rows = np.asarray(ds < cut), np.asarray(ds >= cut)
+        self.x_scaler = StandardScaler().fit(X[fit_rows])
+        self.y_mean, self.y_std = float(y[fit_rows].mean()), float(y[fit_rows].std() or 1.)
+        Xf, yf = self.x_scaler.transform(X[fit_rows]), (y[fit_rows] - self.y_mean) / self.y_std
+        Xv, yv = self.x_scaler.transform(X[valid_rows]), (y[valid_rows] - self.y_mean) / self.y_std
+        mlp = MLPRegressor(hidden_layer_sizes=MLP_HIDDEN_LAYERS, activation='relu', solver='adam',
+                           learning_rate_init=MLP_LEARNING_RATE, batch_size=64, random_state=MLP_SEED, shuffle=True)
+        best, best_model, wait = np.inf, None, 0
+        for _ in range(MAX_ITER):
+            mlp.partial_fit(Xf, yf)
+            loss = float(np.mean((mlp.predict(Xv) - yv) ** 2))
+            if loss < best - 1e-8:
+                best, best_model, wait = loss, copy.deepcopy(mlp), 0
+            else:
+                wait += 1
+                if wait >= EARLY_STOPPING_PATIENCE:
+                    break
+        self.mlp = best_model if best_model is not None else mlp
+        return self
+
+    def predict(self, X):
+        return self.mlp.predict(self.x_scaler.transform(np.asarray(X, dtype=float))) * self.y_std + self.y_mean
 
 
 def winsorise_vectorized(df: pd.DataFrame, group_col: str = 'unique_id', exclude_cols=('ds',)) -> pd.DataFrame:
+    """Clips every feature at its 5th and 95th percentiles of the training window (per pair)."""
     df = df.copy()
     excluded = {group_col, *exclude_cols}
     value_cols = [c for c in df.columns if c not in excluded]
     df[value_cols] = df[value_cols].replace([np.inf, -np.inf], np.nan)
-    df[value_cols] = df.groupby(df[group_col])[value_cols].ffill()
     q05 = df.groupby(group_col)[value_cols].quantile(0.05)
     q95 = df.groupby(group_col)[value_cols].quantile(0.95)
     lower = df[[group_col]].join(q05, on=group_col)[value_cols]
@@ -1503,7 +1668,10 @@ def winsorise_vectorized(df: pd.DataFrame, group_col: str = 'unique_id', exclude
     return df
 
 
-def train_one_window(date, features, regression: str, market: int, D: str, target: str, freq: str, L_days: int):
+def train_one_window(date, features, regression: str, market: int, D: str, target: str, freq: str, L_days: int,
+                     feature_set: str = 'paper'):
+    global FEATURE_SET
+    FEATURE_SET = feature_set                       # workers are separate processes
     torch.set_num_threads(1)
     try:
         if EMBARGO_TRAINING and features.height > 0:
@@ -1529,28 +1697,39 @@ def train_one_window(date, features, regression: str, market: int, D: str, targe
         )
         train_X = train_X.drop_duplicates(subset=['unique_id', 'ds']).set_index(['unique_id', 'ds']).reindex(full_index)
         train_X = train_X.reset_index()
-        train_X = winsorise_vectorized(train_X, group_col='unique_id')
+        train_X = winsorise_vectorized(train_X, group_col='unique_id', exclude_cols=('ds', 'y'))
         if train_X.empty:
             raise ValueError('empty training window after reindex/winsorisation')
-        fill_cols = [c for c in train_X.columns if c not in ('unique_id', 'ds')]
+        # features: past values only (forward fill); the target is never filled: rows without one are dropped
+        fill_cols = [c for c in train_X.columns if c not in ('unique_id', 'ds', 'y')]
         train_X[fill_cols] = train_X.groupby('unique_id')[fill_cols].ffill()
-        train_X[fill_cols] = train_X.groupby('unique_id')[fill_cols].bfill()
-        feature_cols = [c for c in train_X.columns if c not in ('unique_id', 'ds', 'y')]
+        train_X = train_X.dropna(subset=['y'])
+        if train_X.empty:
+            raise ValueError('no training row with a realized target')
+        feature_cols = [c for c in train_X.columns if c not in ('unique_id', 'ds', 'y') and not c.startswith('_')]
         last_date = train_X.groupby('unique_id')['ds'].max()
-        if regression == 'dl':
+        if regression in ('zero', 'har', 'loghar', 'ewma'):
+            if regression == 'zero':
+                estimator, inputs = ConstantModel(), feature_cols[:1]
+            elif regression == 'ewma':
+                estimator = EWMAModel(int(pd.to_timedelta(DAYS_CONVERTER[D], unit='d') // pd.to_timedelta(BASE_FREQ)))
+                inputs = ['_ewma_RV']
+            else:
+                inputs = HAR_COLUMNS
+                estimator = HARModel(log=regression == 'loghar').fit(train_X[inputs], train_X['y'])
+            model = {'estimator': estimator, 'name': regression, 'feature_cols': inputs, 'last_date': last_date,
+                     'fill_values': train_X[inputs].median().fillna(0.), 'clip': (-np.inf, np.inf)}
+        elif regression == 'dl':
             fill_values = train_X[feature_cols].median().fillna(0.)
             clip_low, clip_high = train_X[feature_cols].min().fillna(0.), train_X[feature_cols].max().fillna(0.)
-            mlp = make_pipeline(
-                StandardScaler(),
-                MLPRegressor(hidden_layer_sizes=MLP_HIDDEN_LAYERS, activation='relu', solver='adam',
-                             learning_rate_init=MLP_LEARNING_RATE, batch_size=64, max_iter=MAX_ITER,
-                             early_stopping=True, validation_fraction=MLP_VALIDATION_FRACTION,
-                             n_iter_no_change=EARLY_STOPPING_PATIENCE, random_state=MLP_SEED))
-            mlp = TransformedTargetRegressor(regressor=mlp, transformer=StandardScaler())
-            mlp.fit(train_X[feature_cols].fillna(fill_values).to_numpy(dtype=float), train_X['y'].to_numpy(dtype=float))
+            mlp = ChronologicalMLP(purge=pd.Timedelta(days=DAYS_CONVERTER[D])).fit(
+                train_X[feature_cols].fillna(fill_values).to_numpy(dtype=float), train_X['y'].to_numpy(dtype=float),
+                train_X['ds'].to_numpy())
             model = {'estimator': mlp, 'name': 'MLPRegressor', 'feature_cols': feature_cols,
                      'last_date': last_date, 'fill_values': fill_values, 'clip': (clip_low, clip_high)}
         else:
+            # LightGBM: fixed number of trees (no early stopping, hence no validation split), L2 loss: the forecasts
+            # target the conditional mean (Q_25)
             lgb_model = lgb.LGBMRegressor(force_col_wise=True, learning_rate=1e-1, n_estimators=500,
                                           n_jobs=1, subsample=0.8, colsample_bytree=0.8)
             lgb_model.fit(train_X[feature_cols], train_X['y'])
@@ -1581,9 +1760,9 @@ def evaluate_one_window(model, regression: str, target: str, freq: str, n_steps_
     test_X = test_X.rename({'underlying_name': 'unique_id', 'timestamp': 'ds'}).to_pandas()
     test_X = test_X.drop_duplicates(subset=['unique_id', 'ds'])
     test_X = test_X.set_index(['unique_id', 'ds'])
+    # past values only: a backward fill would carry later feature values into earlier forecasts
     fill_cols = [c for c in test_X.columns if c != target]
     test_X[fill_cols] = test_X.groupby(level=0)[fill_cols].ffill()
-    test_X[fill_cols] = test_X.groupby(level=0)[fill_cols].bfill()
     test_X = test_X.reset_index()
     # only the rows of [keep_from, keep_to) are predicted; the features were filled on all rows before, so these
     # predictions are exactly those of a run without the range
@@ -1619,7 +1798,9 @@ def evaluate_one_window(model, regression: str, target: str, freq: str, n_steps_
 
 
 def process_one_test_window(trained_entry, main_features, target, freq, tmp_sum, date_grid_test, horizon_date,
-                            regression: str, market: int, D: str):
+                            regression: str, market: int, D: str, feature_set: str = 'paper'):
+    global FEATURE_SET
+    FEATURE_SET = feature_set
     if trained_entry is None:
         print(f"WARNING: no trained model available (current window or any earlier fallback) "
               f"for test window {date_grid_test} / {regression} / market={market} / D={D} -- "
@@ -1656,48 +1837,47 @@ def resolve_trained_entry(trained_models, date_grid, date, regression, market, D
     return None
 
 
+def refit_days(args) -> int:
+    return DAYS_CONVERTER[args.refit] if args.refit else DAYS_CONVERTER[args.L]
+
+
+def run_tag(args, include_fi: bool = False) -> str:
+    """Suffix of the output files of a robustness run ('' for the paper's specification). include_fi: also the
+    feature-importance options (their outputs go to their own folder; the forecasts they use do not)."""
+    tag = ''
+    if include_fi:
+        for name, default in [('fi_method', 'permutation'), ('fi_grouping', 'feature'), ('fi_markets', 'augmented')]:
+            if getattr(args, name) != default:
+                tag += f'_{name}-{getattr(args, name)}'
+    if args.feature_set != 'paper':
+        tag += f'_{args.feature_set}'
+    if args.drop_group:
+        tag += f'_drop_{args.drop_group}'
+    if args.refit and args.refit != args.L:
+        tag += f'_refit{args.refit}'
+    if args.L != '3M':
+        tag += f'_L{args.L}'
+    return tag
+
+
+def run_folder(args, include_fi: bool = False) -> str:
+    """Output folder: crypto_option_spot for the paper's specification, crypto_option_spot/runs/<tag> for a
+    robustness run (kept apart so that the forecasts_*_market*.csv merge of slurm_jobs.sh never mixes them)."""
+    tag = run_tag(args, include_fi)
+    folder = f'{args.target_path}/crypto_option_spot' + (f'/runs/{tag[1:]}' if tag else '')
+    os.makedirs(folder, exist_ok=True)
+    return folder
+
+
 def run_for_target(target: str, args):
     dates = pd.date_range(args.start_date, args.end_date, freq='1D', tz=pytz.UTC, inclusive='left').date.tolist()
-    # the pairs of the paper only (constants.SYMBOLS): any other pair in the feature files (XRPUSDT) is left out of
-    # the volatility regimes, the training and the forecasts
-    volatility_regime = pl.scan_parquet(f'{args.target_path}/spot_features.parquet').filter(
-        (pl.col('target') == 'RV') & (pl.col('freq') == '15min') & pl.col('underlying_name').is_in(SYMBOLS)
-    ).select(['underlying_name', 'timestamp', 'target_values']).unique(maintain_order=True).collect().to_pandas()
-    volatility_regime = volatility_regime.groupby('timestamp')['target_values'].mean()
-    volatility_regime = \
-        {freq: pd.DataFrame(pd.qcut(volatility_regime.resample(freq).sum(), q=[0, .33, .66, 1],
-                                    labels=VOL_REGIMES)).assign(freq=freq) for freq in ['15min', '30min', '1h']}
-    volatility_regime = pd.concat(volatility_regime.values()).rename(columns={'target_values': 'volatility_regime'})
-    volatility_regime = \
-        volatility_regime.loc[(volatility_regime.index.date >= pd.to_datetime(args.start_date, utc=True).date())&
-                              (volatility_regime.index.date < pd.to_datetime(args.end_date, utc=True).date())]
-    features = \
-        pl.scan_parquet(f'{args.target_path}/spot_features.parquet').filter(
-            (pl.col('target') == target) & pl.col('underlying_name').is_in(SYMBOLS)).collect()
-    features = features.with_columns([pl.col('features_values').cast(pl.Float32, strict=False)])
-    features = features.pivot(values='features_values',
-                              index=['underlying_name', 'timestamp', 'target', 'target_values'], on='features',
-                              aggregate_function='first')
-    features = features.drop('target').with_columns(pl.col('target_values').alias(target)).drop('target_values')
-    features = features.unique(maintain_order=True)
-    options_features = pl.scan_parquet(f'{args.target_path}/option_features.parquet').filter(
-        pl.col('underlying_name').is_in(SYMBOLS)).collect()
-    options_features = options_features.with_columns([pl.col('features_values').cast(pl.Float32, strict=False)])
-    options_features = options_features.pivot(values='features_values', index=['underlying_name', 'timestamp'],
-                                              on='features', aggregate_function='first')
-    main_features_base = features.join(options_features, on=['underlying_name', 'timestamp'], how='left')
-    main_features_base = main_features_base.sort(['underlying_name', 'timestamp']).with_columns(
-        pl.all().forward_fill().over('underlying_name')
-    )
-    main_features_base = main_features_base.with_columns(pl.col('timestamp').dt.replace_time_zone(None))
-    check_base_grid(main_features_base)
+    # the pairs of the paper only (constants.SYMBOLS)
+    volatility_regime = regimes_frame(args).set_index('timestamp')
+    main_features_base = load_main_features(args, target, args.drop_group)
     main_features_by_D = dict()
     for D, freq in itertools.product(D_LIST, REPORT_FREQS):
         n_heads_agg = int(pd.to_timedelta(DAYS_CONVERTER[D], unit='d') // pd.to_timedelta(BASE_FREQ))
-        rolled = main_features_base.sort(['underlying_name', 'timestamp']).with_columns(
-            pl.col(target).rolling_sum(window_size=n_heads_agg, min_samples=n_heads_agg)
-              .shift(-(n_heads_agg - 1)).over('underlying_name').alias(target)
-        )
+        rolled = horizon_target(main_features_base, target, n_heads_agg)
         cols_to_drop = [
             col for col in contemporanous_features[target] + [f'{c}_{D}' for c in contemporanous_features[target]]
             if col in rolled.columns
@@ -1706,13 +1886,17 @@ def run_for_target(target: str, args):
     L_days = DAYS_CONVERTER[args.L]
     check_training_length(L_days)
     start_idx = np.searchsorted(dates, dates[0] + relativedelta(days=L_days))
-    date_grid = dates[start_idx::L_days]
+    # refit every --refit days (default: every --L days), each time on the last L days (Q_22)
+    date_grid = dates[start_idx::refit_days(args)]
     date_masks = \
         {(d, D, freq): ((main_features_by_D[(D, freq)]['timestamp'] >= pl.lit(d - relativedelta(days=L_days))) &
                         (main_features_by_D[(D, freq)]['timestamp'] < pl.lit(d - relativedelta(days=embargo_days(D)))))
          for d, D, freq in itertools.product(date_grid, D_LIST, REPORT_FREQS)}
     date_grid_regressions_markets_Ds_freqs = \
         list(itertools.product(date_grid, list(regression_dd.keys()), [0, 1], D_LIST, REPORT_FREQS))
+    benchmarks = BENCHMARKS[target] if args.drop_group is None and args.benchmarks else []
+    date_grid_regressions_markets_Ds_freqs += list(itertools.product(date_grid, benchmarks, [0], D_LIST,
+                                                                     REPORT_FREQS))
     print(f'[Training] {len(date_grid_regressions_markets_Ds_freqs)} (date, regression, market, D, freq) windows '
           f'to train across {args.cpu_count} worker(s) for target={target}.')
     with tqdm_joblib(tqdm(desc=f'Model training windows (target={target})',
@@ -1720,7 +1904,7 @@ def run_for_target(target: str, args):
         trained_models = dict(Parallel(n_jobs=args.cpu_count, backend='loky')(
             delayed(train_one_window)(
                 date, main_features_by_D[(D, freq)].filter(date_masks[(date, D, freq)]), regression, market, D,
-                target, freq, L_days)
+                target, freq, L_days, args.feature_set)
             for date, regression, market, D, freq in date_grid_regressions_markets_Ds_freqs
         ))
     date_grid_np = np.array(date_grid)
@@ -1760,7 +1944,8 @@ def run_for_target(target: str, args):
                 for d, mask in date_masks_tests_by_D[(D, freq)].items()
             }
             date_grid_test = date_grid_test_by_D[(D, freq)]
-            regression_grid_test = list(itertools.product(range(len(date_grid_test)), regression_dd.keys()))
+            regressions = list(regression_dd.keys()) + (benchmarks if market == 0 else [])
+            regression_grid_test = list(itertools.product(range(len(date_grid_test)), regressions))
             with tqdm_joblib(tqdm(desc=f'Test windows (target={target}, market={market}, D={D}, freq={freq})',
                                   total=len(regression_grid_test))):
                 results = Parallel(n_jobs=args.cpu_count, backend='loky')(
@@ -1769,7 +1954,7 @@ def run_for_target(target: str, args):
                                               regression, market, D, freq),
                         main_features_test_cache[date_grid_test[i]],
                         target, freq, n_steps_ahead_scaler_by_D_freq[(D, freq)][i], date_grid_test[i],
-                        horizon_dates_by_D[(D, freq)][i], regression, market, D)
+                        horizon_dates_by_D[(D, freq)][i], regression, market, D, args.feature_set)
                     for i, regression in regression_grid_test)
             n_total_windows = len(results)
             pairs = [(f, a) for f, a in results if f is not None]
@@ -1815,9 +2000,10 @@ def run_for_target(target: str, args):
         metric_summary = \
             metric.groupby(['regression', 'freq', 'D', 'volatility_regime', 'market', 'target'])[['MASE']].mean()
         metric_summary = metric_summary.reset_index()
-        forecasts_path = f'{args.target_path}/crypto_option_spot/forecasts_{target}_market{market}.csv'
+        folder = run_folder(args)
+        forecasts_path = f'{folder}/forecasts_{target}_market{market}.csv'
         market_forecasts.to_csv(forecasts_path, mode='a', header=not os.path.exists(forecasts_path), index=False)
-        metric_path = f'{args.target_path}/crypto_option_spot/metric_{target}_market{market}.csv'
+        metric_path = f'{folder}/metric_{target}_market{market}.csv'
         metric_summary.to_csv(metric_path, mode='a', header=not os.path.exists(metric_path), index=False)
         print(f'[Done] target={target}, market={market}: forecasts and metrics computed across D={D_LIST} '
               f'and freq={REPORT_FREQS}.')
@@ -1837,14 +2023,29 @@ def window_errors(forecast_df: pd.DataFrame, naive: pd.DataFrame, regimes: pd.Da
         n=('abs_error', 'size'), abs_error=('abs_error', 'mean'), abs_error_naive=('abs_error_naive', 'mean'))
 
 
+def feature_base(feature: str) -> str:
+    """The variable of a lagged feature: RV_1W -> RV, spread_call_1h -> spread_call."""
+    parts = feature.split('_')
+    return '_'.join(parts[:-1]) if len(parts) > 1 and parts[-1] in INTRADAY_LAGS + INTERDAY_LAGS else feature
+
+
+def is_option_feature(feature: str) -> bool:
+    return feature.startswith(OPTION_PREFIXES + EXTENDED_OPTION_PREFIXES)
+
+
 def feature_importance_window(model, main_features_i: pl.DataFrame, target: str, market: int, D: str, freq: str,
                               date_test, horizon_end, tmp_sum: int, seed: int, regression: str,
-                              regression_type: str, pairs: list, regimes: pd.DataFrame) -> list:
+                              regression_type: str, pairs: list, regimes: pd.DataFrame,
+                              method: str = 'permutation', grouping: str = 'feature') -> list:
     """Feature importance of one test window of one (regression, freq, D, market) model, scored on the pairs whose
     best model it is (`pairs`). A module-level function that receives only its own window (features, model, regimes):
     a worker process never holds the full feature set, so memory stays flat with --cpu_count.
-    The noise added to a feature is scaled by its standard deviation over all pairs of the window, so the
-    perturbation of a pair does not depend on which other pairs selected the same model."""
+    method 'permutation' (Q_31): the feature of every pair is shifted circularly in time by a random offset of at
+    least one day, which keeps its values, support and autocorrelation (spreads stay positive, indicators binary) and
+    only breaks its alignment with the other features and the target. method 'gaussian' (the previous version):
+    noise scaled by the feature's standard deviation over all pairs of the window.
+    grouping 'base' (Q_32): all the lags of a variable (RV_15min ... RV_1M) are perturbed together, with the same
+    offset, and reported under the variable's name; 'feature': one feature at a time."""
     torch.set_num_threads(1)
     start = pd.Timestamp(date_test)
     horizon_end = pd.Timestamp(horizon_end)
@@ -1873,17 +2074,33 @@ def feature_importance_window(model, main_features_i: pl.DataFrame, target: str,
     baseline = window_errors(baseline_forecast, naive, regimes)
     if baseline.empty:
         return []
-    main_features_pd = main_features_i.to_pandas()
+    main_features_pd = main_features_i.to_pandas().sort_values(['underlying_name', 'timestamp']).reset_index(drop=True)
     feature_cols = [c for c in main_features_pd.columns if c not in ('underlying_name', 'timestamp', target)]
+    groups = dict()
+    for c in feature_cols:
+        groups.setdefault(feature_base(c) if grouping == 'base' else c, []).append(c)
     rng_local = np.random.default_rng(seed)
+    pair_rows = [np.flatnonzero(main_features_pd['underlying_name'].to_numpy() == p)
+                 for p in main_features_pd['underlying_name'].unique()]
+    min_shift = int(pd.Timedelta('1D') / pd.to_timedelta(BASE_FREQ))
     records = []
-    for col in feature_cols:
-        col_std = main_features_pd[col].std()
-        noise_scale = col_std if col_std and not np.isnan(col_std) else 1.0
-        original_col = main_features_pd[col].copy()
+    for col, members in groups.items():
+        originals = main_features_pd[members].copy()
         window_scores = []
         for _ in range(FEAT_IMP_N_ITER):
-            main_features_pd[col] = original_col + rng_local.normal(scale=noise_scale, size=len(main_features_pd))
+            if method == 'gaussian':
+                for member in members:
+                    scale = originals[member].std()
+                    scale = scale if scale and not np.isnan(scale) else 1.0
+                    main_features_pd[member] = originals[member] + rng_local.normal(scale=scale,
+                                                                                  size=len(main_features_pd))
+            else:
+                for rows in pair_rows:
+                    if len(rows) <= 2 * min_shift:
+                        continue
+                    offset = int(rng_local.integers(min_shift, len(rows) - min_shift))
+                    for member in members:
+                        main_features_pd.loc[rows, member] = np.roll(originals[member].to_numpy()[rows], offset)
             try:
                 jittered_forecast = model_forecast(pl.from_pandas(main_features_pd))
             except Exception:
@@ -1891,7 +2108,7 @@ def feature_importance_window(model, main_features_i: pl.DataFrame, target: str,
             if jittered_forecast.empty:
                 continue
             window_scores.append(window_errors(jittered_forecast, naive, regimes)['abs_error'])
-        main_features_pd[col] = original_col
+        main_features_pd[members] = originals
         if not window_scores:
             continue
         jittered_error = pd.concat(window_scores, axis=1).mean(axis=1)        # averaged over the noise draws
@@ -1911,7 +2128,8 @@ def run_feature_importance(target_path: str, target: str, args) -> pd.DataFrame:
     """Top features of every (target, underlying_name, D, volatility regime), each (pair, D) scored with its own best
     (regression, freq) of generate_mase_best_models.py (lowest out-of-sample MASE averaged over X^S and X^(S,O), whole
     sample, as in generate_pnl.py). Returns the ranking (also written to features_importance_ranked_{target}.csv)."""
-    forecasts_path = f'{target_path}/crypto_option_spot/forecasts.parquet'
+    folder = run_folder(args)              # crypto_option_spot, or the folder of a robustness run
+    forecasts_path = f'{folder}/forecasts.parquet'
     if not os.path.exists(forecasts_path):
         raise FileNotFoundError(f'feature importance selects the best (regression, freq) of every (pair, D) from '
                                 f'{forecasts_path}, which does not exist: run csv_2_parquet.py first.')
@@ -1933,59 +2151,25 @@ def run_feature_importance(target_path: str, target: str, args) -> pd.DataFrame:
     print(f'[FeatureImportance] target={target}: {len(models)} (D, regression, freq) model(s) to evaluate: '
           f'{models}', flush=True)
     dates = pd.date_range(args.start_date, args.end_date, freq='1D', tz=pytz.UTC, inclusive='left').date.tolist()
-    volatility_regime = pl.scan_parquet(f'{args.target_path}/spot_features.parquet')
-    volatility_regime = volatility_regime.filter((pl.col('target') == 'RV') & (pl.col('freq') == '15min')
-                                                 & pl.col('underlying_name').is_in(SYMBOLS))
-    volatility_regime = volatility_regime.select(['underlying_name', 'timestamp', 'target_values'])
-    volatility_regime = volatility_regime.unique(maintain_order=True).collect().to_pandas()
-    volatility_regime = volatility_regime.groupby('timestamp')['target_values'].mean()
-    volatility_regime = {freq: pd.DataFrame(pd.qcut(volatility_regime.resample(freq).sum(), q=[0, .33, .66, 1],
-                                                    labels=VOL_REGIMES)).assign(freq=freq)
-                         for freq in ['15min', '30min', '1h']}
-    volatility_regime = pd.concat(volatility_regime.values()).rename(columns={'target_values': 'volatility_regime'})
-    volatility_regime = volatility_regime.loc[(volatility_regime.index.date >=
-                                               pd.to_datetime(args.start_date, utc=True).date()) &
-                                              (volatility_regime.index.date <
-                                               pd.to_datetime(args.end_date, utc=True).date())]
-    volatility_regime.index.name = 'timestamp'
-    volatility_regime = volatility_regime.reset_index()
-    # the forecasts carry naive UTC timestamps (the feature timestamps are made naive below)
+    volatility_regime = regimes_frame(args)
+    # the forecasts carry naive UTC timestamps (the feature timestamps are made naive)
     volatility_regime['timestamp'] = (pd.to_datetime(volatility_regime['timestamp'], utc=True)
                                       .dt.tz_localize(None).astype('datetime64[ns]'))
     volatility_regime['volatility_regime'] = volatility_regime['volatility_regime'].astype(str)
     regimes_by_freq = {freq: g[['timestamp', 'volatility_regime']].sort_values('timestamp').reset_index(drop=True)
                        for freq, g in volatility_regime.groupby('freq')}
-    features = pl.scan_parquet(f'{args.target_path}/spot_features.parquet').filter(
-        (pl.col('target') == target) & pl.col('underlying_name').is_in(SYMBOLS)).collect()
-    features = features.with_columns([pl.col('features_values').cast(pl.Float32, strict=False)])
-    features = features.pivot(values='features_values',
-                              index=['underlying_name', 'timestamp', 'target', 'target_values'], on='features',
-                              aggregate_function='first')
-    features = features.drop('target').with_columns(pl.col('target_values').alias(target)).drop('target_values')
-    features = features.unique(maintain_order=True)
-    options_features = pl.scan_parquet(f'{args.target_path}/option_features.parquet').filter(
-        pl.col('underlying_name').is_in(SYMBOLS)).collect()
-    options_features = options_features.with_columns([pl.col('features_values').cast(pl.Float32, strict=False)])
-    options_features = options_features.pivot(values='features_values', index=['underlying_name', 'timestamp'],
-                                              on='features', aggregate_function='first')
-    main_features_base = features.join(options_features, on=['underlying_name', 'timestamp'], how='left')
-    main_features_base = main_features_base.sort(['underlying_name', 'timestamp'])
-    main_features_base = main_features_base.with_columns(pl.all().forward_fill().over('underlying_name'))
-    main_features_base = main_features_base.with_columns(pl.col('timestamp').dt.replace_time_zone(None))
-    check_base_grid(main_features_base)
+    main_features_base = load_main_features(args, target)
     main_features_by_D = dict()
     for D, freq in itertools.product(model_Ds, model_freqs):
         n_heads_agg = int(pd.to_timedelta(DAYS_CONVERTER[D], unit='d') // pd.to_timedelta(BASE_FREQ))
-        rolled = (main_features_base.sort(['underlying_name', 'timestamp']).with_columns(pl.col(target).rolling_sum(
-                    window_size=n_heads_agg, min_samples=n_heads_agg).shift(-(n_heads_agg - 1)).over('underlying_name')
-                                                                                         .alias(target)))
+        rolled = horizon_target(main_features_base, target, n_heads_agg)
         cols_to_drop = [col for col in (contemporanous_features[target] +
                                         [f'{c}_{D}' for c in contemporanous_features[target]]) if col in rolled.columns]
         main_features_by_D[(D, freq)] = rolled.drop(cols_to_drop)
     L_days = DAYS_CONVERTER[args.L]
     check_training_length(L_days)
     start_idx = np.searchsorted(dates, dates[0] + relativedelta(days=L_days))
-    date_grid = dates[start_idx::L_days]
+    date_grid = dates[start_idx::refit_days(args)]
     date_masks = {
         (d, D, freq): (
             (main_features_by_D[(D, freq)]['timestamp'] >=
@@ -1995,15 +2179,16 @@ def run_feature_importance(target_path: str, target: str, args) -> pd.DataFrame:
         )
         for d, (D, _, freq) in itertools.product(date_grid, models)
     }
+    fi_markets = [1] if args.fi_markets == 'augmented' else [0, 1]
     training_windows = [(date, D, regression_types[regression], freq, market)
-                        for date, (D, regression, freq), market in itertools.product(date_grid, models, [0, 1])]
+                        for date, (D, regression, freq), market in itertools.product(date_grid, models, fi_markets)]
     print(f'[FeatureImportance] {len(training_windows)} (date, D, regression, freq, market) windows to train across '
           f'{args.cpu_count} worker(s) for target={target}.', flush=True)
     with tqdm_joblib(tqdm(desc=f'Feature importance training windows (target={target})',
                           total=len(training_windows))):
         trained_models = dict(Parallel(n_jobs=args.cpu_count, backend='loky')(delayed(train_one_window)(
             date, main_features_by_D[(D, freq)].filter(date_masks[(date, D, freq)]), regression_type,
-            market, D, target, freq, L_days)
+            market, D, target, freq, L_days, args.feature_set)
             for date, D, regression_type, freq, market in training_windows))
     date_grid_np = np.array(date_grid)
     end = np.datetime64(args.end_date)
@@ -2040,7 +2225,7 @@ def run_feature_importance(target_path: str, target: str, args) -> pd.DataFrame:
 
     window_stride = 5
     tasks = []
-    for market in [1, 0]:
+    for market in fi_markets:
         for D, regression, freq in models:
             date_grid_test = date_grid_test_by_D[(D, freq)]
             windows_to_run = [i for i in range(len(date_grid_test)) if i % window_stride == 0]
@@ -2058,13 +2243,14 @@ def run_feature_importance(target_path: str, target: str, args) -> pd.DataFrame:
                 continue
             main_features_i = filter_market_features(
                 main_features_by_D[(D, freq)].filter(date_masks_tests_by_D[(D, freq)][date_test]), target, market)
+            main_features_i = main_features_i.drop([c for c in main_features_i.columns if c.startswith('_')])
             regimes = regimes_by_freq[freq]
             regimes = regimes.loc[(regimes['timestamp'] >= pd.Timestamp(date_test)) &
                                   (regimes['timestamp'] < pd.Timestamp(horizon_end))]
             yield delayed(feature_importance_window)(
                 trained_entry[0], main_features_i, target, market, D, freq, date_test, horizon_end,
                 n_steps_ahead_scaler_by_D_freq[(D, freq)][i], 123 + i, regression, regression_types[regression],
-                pairs_by_model[(D, regression, freq)], regimes)
+                pairs_by_model[(D, regression, freq)], regimes, args.fi_method, args.fi_grouping)
     print(f'[FeatureImportance] {len(tasks)} (market, D, regression, freq, window) tasks to evaluate across '
           f'{args.cpu_count} worker(s) for target={target}.', flush=True)
     with tqdm_joblib(tqdm(desc=f'Feature importance windows (target={target})', total=len(tasks))):
@@ -2072,13 +2258,15 @@ def run_feature_importance(target_path: str, target: str, args) -> pd.DataFrame:
     importance_df = pd.DataFrame([record for window_records in results for record in window_records])
     if importance_df.empty:
         raise ValueError(f'feature importance of target={target} produced no record: check the warnings above')
-    ranked = aggregate_feature_importance(importance_df, args.target_path, target)
+    ranked = aggregate_feature_importance(importance_df, run_folder(args, include_fi=True), target, args.fi_grouping)
     print(f'[Done] target={target}: out-of-sample feature importance of {len(models)} best (D, regression, freq) '
           f'model(s), every {window_stride}th test window, {ranked["feature"].nunique()} features.', flush=True)
     return ranked
 
 
-def aggregate_feature_importance(importance_df: pd.DataFrame, target_path: str, target: str) -> pd.DataFrame:
+def aggregate_feature_importance(importance_df: pd.DataFrame, target_path: str, target: str,
+                                 grouping: str = 'feature') -> pd.DataFrame:
+    """target_path: the output folder (crypto_option_spot or a robustness run's folder)."""
     """Out-of-sample MASE of every (pair, D, regime, market, feature), with and without perturbation, from the window
     records of feature_importance_window, and the ranking averaged over the markets.
     MASE = sum |y - y_hat| / sum |y - y_naive| over all the forecasts of the group (every pair has one model per D).
@@ -2100,16 +2288,30 @@ def aggregate_feature_importance(importance_df: pd.DataFrame, target_path: str, 
     per_market['relative_MASE'] = per_market['MASE'] / per_market['MASE_baseline']
     per_market = per_market[['n', 'MASE', 'MASE_baseline', 'relative_MASE', 'abs_error_sum',
                              'abs_error_baseline_sum', 'abs_error_naive_sum']].reset_index()
-    detail_path = f'{target_path}/crypto_option_spot/features_importance_{target}.csv'
+    detail_path = f'{target_path}/features_importance_{target}.csv'
     per_market.to_csv(detail_path, mode='w', header=True, index=False)
-    # averaged over X^S and X^(S,O); an option feature exists in X^(S,O) only, so it is ranked on X^(S,O) alone
-    ranked = (per_market.groupby([c for c in group if c != 'market'], observed=True)
+    # Q_33: all features, spot and option, are ranked within the same fitted model, the augmented one (X^(S,O));
+    # with --fi_markets both, X^S is kept in the detail file only
+    augmented = per_market[per_market['market'] == 1]
+    ranked = (augmented.groupby([c for c in group if c != 'market'], observed=True)
               .agg(relative_MASE=('relative_MASE', 'mean'), n_markets=('market', 'nunique')).reset_index())
     ranked = ranked.sort_values(['target', 'underlying_name', 'D', 'volatility_regime', 'relative_MASE', 'feature'],
                                 ascending=[True, True, True, True, False, True])
     ranked['rank'] = ranked.groupby(['target', 'underlying_name', 'D', 'volatility_regime']).cumcount() + 1
-    ranked_path = f'{target_path}/crypto_option_spot/features_importance_ranked_{target}.csv'
+    ranked_path = f'{target_path}/features_importance_ranked_{target}.csv'
     ranked.to_csv(ranked_path, mode='w', header=True, index=False)
+    # Q_34: share of option features among the candidates and among the top FEAT_IMP_TOP, per (pair, D, regime)
+    keys = ['target', 'underlying_name', 'D', 'volatility_regime']
+    enrichment = ranked.assign(option=ranked['feature'].map(is_option_feature)).groupby(keys, observed=True).apply(
+        lambda g: pd.Series({'n_candidates': len(g), 'share_option_candidates': g['option'].mean(),
+                             'share_option_top': g.loc[g['rank'] <= FEAT_IMP_TOP, 'option'].mean()}),
+        include_groups=False).reset_index()
+    enrichment['enrichment'] = enrichment['share_option_top'] / enrichment['share_option_candidates']
+    enrichment_path = f'{target_path}/features_importance_enrichment_{target}.csv'
+    enrichment.to_csv(enrichment_path, index=False)
+    pooled = enrichment.groupby('volatility_regime')[['share_option_candidates', 'share_option_top']].mean()
+    print(f'[FeatureImportance] target={target}: share of option features among candidates vs top {FEAT_IMP_TOP} '
+          f'(mean over pairs and horizons):\n{pooled}\n(per cell in {enrichment_path})', flush=True)
     print(f'[FeatureImportance] target={target}: per market (with the error sums) in {detail_path}, ranking (averaged '
           f'over the markets, regimes and unconditional) in {ranked_path}.', flush=True)
     return ranked
@@ -2163,17 +2365,16 @@ def feature_importance_latex(ranked: pd.DataFrame, top: int = FEAT_IMP_TOP) -> s
     lines += [r'            \bottomrule', r'        \end{tabular}', r'    }',
               rf'    \caption{{Top {top} predictive features by target, pair, forecast horizon and volatility regime. '
               r'Each (pair, horizon) uses its best (regression, frequency), the one with the lowest out-of-sample '
-              r'MASE averaged over $X^S$ and $X^{(S,O)}$. The value is the relative MASE: the out-of-sample MASE '
-              r'with the feature perturbed by Gaussian noise divided by the MASE without perturbation, averaged over '
-              r'$X^S$ and $X^{(S,O)}$ (over $X^{(S,O)}$ alone for option features); above 1, the feature matters.}',
+              r'MASE averaged over $X^S$ and $X^{(S,O)}$. ' + FI_CAPTION.split('$X^{(S,O)}$. ', 1)[1] + '}',
               r'    \label{tab:featureimportance}', r'\end{table}']
     return '\n'.join(lines) + '\n'
 
 
 FI_CAPTION = (r'Each (pair, horizon) uses its best (regression, frequency), the one with the lowest out-of-sample '
-              r'MASE averaged over $X^S$ and $X^{(S,O)}$. The value is the relative MASE: the out-of-sample MASE '
-              r'with the feature perturbed by Gaussian noise divided by the MASE without perturbation, averaged over '
-              r'$X^S$ and $X^{(S,O)}$ (over $X^{(S,O)}$ alone for option features); above 1, the feature matters.')
+              r'MASE averaged over $X^S$ and $X^{(S,O)}$. All features are ranked within the model with option '
+              r'features, $X^{(S,O)}$. The value is the relative MASE: the out-of-sample MASE with the feature '
+              r'permuted in time (block permutation within each pair) divided by the MASE without perturbation; '
+              r'above 1, the feature matters.')
 
 
 def _fi_panel(ranked: pd.DataFrame, target: str, title: str, regimes: list, top: int) -> str:
@@ -2252,9 +2453,8 @@ def feature_importance_regimes_latex(ranked: pd.DataFrame, top: int = FEAT_IMP_T
     return '\n'.join(out)
 
 
-def write_feature_importance_table(target_path: str) -> None:
-    """Pooled LaTeX table of both targets from the features_importance_ranked_{target}.csv files that exist."""
-    folder = f'{target_path}/crypto_option_spot'
+def write_feature_importance_table(folder: str) -> None:
+    """Pooled LaTeX table of both targets from the features_importance_ranked_{target}.csv files of folder."""
     paths = [f'{folder}/features_importance_ranked_{target}.csv' for target in TARGET_LIST]
     paths = [path for path in paths if os.path.exists(path)]
     if not paths:
@@ -2284,7 +2484,28 @@ if __name__ == "__main__":
                         default='../data_centre')
     parser.add_argument('--cpu_count', type=int, default=1, help='Number of processes to use for the pipeline.')
     parser.add_argument('--feature_importance', type=int, default=0, help='Feature importance part of the pipeline.')
+    parser.add_argument('--refit', type=str, default=None,
+                        help='Refit interval (e.g. 1W, 1M; Q_22). Default: --L, the paper (refit every training window).')
+    parser.add_argument('--feature_set', type=str, default='paper', choices=['paper', 'extended'],
+                        help='extended: add the robustness features of generate_features.py --extended 1 (Q_3, Q_11, '
+                             'Q_12, Q_14, Q_15, Q_16, Q_19, Q_65).')
+    parser.add_argument('--drop_group', type=str, default=None, choices=list(FEATURE_GROUPS),
+                        help='Retrain X^(S,O) without one option feature group (ablation, Q_35).')
+    parser.add_argument('--benchmarks', type=int, default=1,
+                        help='1: also forecast with the zero, HAR, log-HAR and EWMA benchmarks (Q_23, Q_61).')
+    parser.add_argument('--regime_method', type=str, default='full', choices=['full', 'trailing'],
+                        help='full: ex post terciles of the bar RV (the paper); trailing: previous-day RV and '
+                             'expanding thresholds (Q_28).')
+    parser.add_argument('--regime_measure', type=str, default='raw', choices=['raw', 'logz', 'btc'],
+                        help='Market RV: raw cross-sectional mean (the paper), mean standardized log RV, BTC (Q_29).')
+    parser.add_argument('--fi_method', type=str, default='permutation', choices=list(FI_METHODS),
+                        help='Perturbation of the feature importance (Q_31).')
+    parser.add_argument('--fi_grouping', type=str, default='feature', choices=['feature', 'base'],
+                        help='base: perturb all lags of a variable jointly (Q_32).')
+    parser.add_argument('--fi_markets', type=str, default='augmented', choices=['augmented', 'both'],
+                        help='Rank all features within the augmented model X^(S,O) (Q_33); both: also score X^S.')
     args = parser.parse_args()
+    FEATURE_SET = args.feature_set
     print(args)
     print(f'targets={TARGET_LIST}, markets=[1, 0], D={D_LIST}, report_freqs={REPORT_FREQS}')
     for target in TARGET_LIST:
@@ -2293,5 +2514,5 @@ if __name__ == "__main__":
         else:
             run_feature_importance(args.target_path, target, args)
     if args.feature_importance != 0:
-        write_feature_importance_table(args.target_path)
+        write_feature_importance_table(run_folder(args, include_fi=True))
     print('[Done] All targets, markets, D, and reporting frequencies processed.')

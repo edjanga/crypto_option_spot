@@ -6,15 +6,89 @@ from constants import SYMBOLS
 from pandas.api.types import CategoricalDtype
 from itertools import product
 import argparse
+D_DAYS = {'1D': 1, '1W': 7, '1M': 30}
+
+
+def svix_rv_vs(target_path: str, figure_folder: str = './figures') -> pd.DataFrame:
+    """Figures 3 and 7 of the paper (Q_60): for each pair (rows) and horizon (columns), Crypto SVIX, the forecast
+    volatility sqrt(RV) of X^S and X^(S,O) (the selected RV model of the pair and horizon, the forecast annualized
+    with 360 / D before the square root, as in generate_pnl.py) and the SVIX-based volatility spread
+    VS = Crypto SVIX - sqrt(RV), in annualized percentage points, daily means. Figure 3 uses the aggregated Crypto
+    SVIX, Figure 7 the pair-specific one. Returns the daily series (also written to crypto_option_spot/vs.csv)."""
+    import polars as pl
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+    from generate_mase_best_models import select_best_models
+    folder = f'{target_path}/crypto_option_spot'
+    best = select_best_models(f'{folder}/forecasts.parquet').filter(pl.col('target') == 'RV')
+    pieces = []
+    for row in best.iter_rows(named=True):
+        fc = (pl.scan_parquet(f'{folder}/forecasts.parquet')
+              .filter((pl.col('target') == 'RV') & (pl.col('underlying_name') == row['underlying_name']) &
+                      (pl.col('D') == row['D']) & (pl.col('regression') == row['regression']) &
+                      (pl.col('freq') == row['freq']))
+              .select(['underlying_name', 'D', 'market', 'timestamp', 'y_hat']).collect().to_pandas())
+        pieces.append(fc)
+    fc = pd.concat(pieces, ignore_index=True)
+    fc['vol'] = np.sqrt((fc['y_hat'] * 360 / fc['D'].map(D_DAYS)).clip(lower=0)) * 100
+    fc['day'] = pd.to_datetime(fc['timestamp'], utc=True).dt.floor('D')
+    vol = fc.groupby(['underlying_name', 'D', 'market', 'day'])['vol'].mean().unstack('market') \
+        .rename(columns={0: 'vol_S', 1: 'vol_SO'})
+    svix = pd.read_parquet(f'{folder}/svix.parquet')
+    svix = svix[svix['aggregated'].isin([0, 1])]
+    svix['D'] = svix['D'].str.upper()
+    svix['day'] = pd.to_datetime(svix['timestamp'], utc=True).dt.floor('D')
+    svix = svix.groupby(['aggregated', 'underlying_name', 'D', 'day'])['svix'].mean() * 100
+    out = []
+    for aggregated in [1, 0]:
+        s = svix.xs(aggregated, level='aggregated').rename('svix')
+        frame = vol.join(s, how='inner').reset_index()
+        frame['VS_S'], frame['VS_SO'] = frame['svix'] - frame['vol_S'], frame['svix'] - frame['vol_SO']
+        out.append(frame.assign(aggregated=aggregated))
+    out = pd.concat(out, ignore_index=True)
+    out.to_csv(f'{folder}/vs.csv', index=False)
+    horizons = ['1D', '1W', '1M']
+    for aggregated, name in [(1, 'svix_rv_vs.pdf'), (0, 'svix_rv_vs_non_aggregated.pdf')]:
+        data = out[out['aggregated'] == aggregated]
+        fig = make_subplots(rows=len(SYMBOLS), cols=len(horizons), shared_xaxes=False, vertical_spacing=.06,
+                            horizontal_spacing=.05, column_titles=[f'<i>{D.lower()}</i>' for D in horizons],
+                            row_titles=[p.replace('USDT', '/USDT') for p in SYMBOLS])
+        series = [('svix', 'Crypto SVIX', 'black', 'solid'), ('vol_S', '√RV - X<sup>S</sup>', '#1f77b4', 'solid'),
+                  ('vol_SO', '√RV - X<sup>(S,O)</sup>', '#1f77b4', 'dash'),
+                  ('VS_S', 'VS - X<sup>S</sup>', '#d62728', 'solid'), ('VS_SO', 'VS - X<sup>(S,O)</sup>', '#d62728', 'dash')]
+        for i, pair in enumerate(SYMBOLS):
+            for j, D in enumerate(horizons):
+                g = data[(data['underlying_name'] == pair) & (data['D'] == D)].sort_values('day')
+                for column, label, color, dash in series:
+                    if column in g:
+                        fig.add_trace(go.Scatter(x=g['day'], y=g[column], mode='lines', name=label,
+                                                 line=dict(color=color, dash=dash, width=1.5),
+                                                 showlegend=i == 0 and j == 0), row=i + 1, col=j + 1)
+        fig.update_layout(width=1600, height=1600, paper_bgcolor='white', plot_bgcolor='white',
+                          legend=dict(orientation='h', yanchor='top', y=-0.04, xanchor='center', x=.5))
+        fig.update_xaxes(showline=True, linecolor='black', showgrid=False)
+        fig.update_yaxes(showline=True, linecolor='black', showgrid=False, zeroline=True, zerolinecolor='grey')
+        os.makedirs(figure_folder, exist_ok=True)
+        fig.write_image(f'{figure_folder}/{name}', format='pdf')
+    print(f'Figures svix_rv_vs.pdf and svix_rv_vs_non_aggregated.pdf written to {figure_folder}; series in '
+          f'{folder}/vs.csv')
+    return out
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Script generating all performance tables.')
     parser.add_argument('--target_path', type=str, help='Directory where database is located',
                         default='./data_centre')
-    parser.add_argument('--type', type=str, help='Type of table to generate', default='mase_reporting')
+    parser.add_argument('--type', type=str, help='Type of table to generate (svix_rv_vs: Figures 3 and 7, with the '
+                                                 'SVIX-based volatility spread VS; svix_rv_vrp_effect is its old name)',
+                        default='mase_reporting')
     args = parser.parse_args()
     print(args)
+    if args.type in ('svix_rv_vs', 'svix_rv_vrp_effect'):
+        svix_rv_vs(args.target_path)
+        raise SystemExit(0)
+    # NOTE: the MASE and feature-importance branches below read the legacy metric.csv / features_importance.csv; the
+    # tables of the paper are written by generate_mase_regimes.py and generate_results.py --feature_importance 1
     ####################################################################################################################
     ## Order
     ####################################################################################################################
@@ -26,6 +100,7 @@ if __name__ == '__main__':
     ## Model selection
     ####################################################################################################################
     mase = pd.read_csv(f'{args.target_path}/crypto_option_spot/metric.csv')
+    mase = mase[mase['regression'].isin(['lightgbm', 'mlp'])]     # the benchmarks are scored by generate_mase_regimes.py
     mase = mase.set_index('D')
     model_ranking = mase.groupby(by=[pd.Grouper(key='target'),
                                      pd.Grouper(key='regression'),
@@ -44,7 +119,7 @@ if __name__ == '__main__':
             tmp.index = \
                 [f'${freq[:2]}\\mathrm{{{freq[2:]}}}$' if 'min' in freq else f'${freq[0]}\\mathrm{{{freq[1]}}}$'
                  for freq in tmp.index]
-            tmp.columns = ['LightGBM', 'SOFTS']
+            tmp.columns = [{'lightgbm': 'LightGBM', 'mlp': 'MLP'}.get(c, c) for c in tmp.columns]
             mase_min = tmp.min().min()
             tmp = tmp.map(lambda x, y: f'$\\mathbf{{{x:.4}}}$' if x == y else x, y=mase_min)
             tmp = tmp.style.format(decimal='.', thousands=',', precision=4)
@@ -53,6 +128,7 @@ if __name__ == '__main__':
                 mase_per_regression_pair.writelines(tmp.to_latex())
         metric_per_target = dict()
         tmp = pd.read_csv(f'{args.target_path}/crypto_option_spot/metric.csv')
+        tmp = tmp[tmp['regression'].isin(['lightgbm', 'mlp'])]
         for target, values in mase_comparison.items():
             metric_per_target[target] = \
                 tmp.query('target == @values[0] and regression == @values[1] and freq == @values[-1]')
@@ -107,7 +183,7 @@ if __name__ == '__main__':
                 mase_performance.loc[:, option_features[:, :, 1]].map(
                     lambda x: f'$\\mathbf{{{x:.2f}}}$\\%' if x < 0 else f'${x:.2f}$\\%')
             mase_performance.columns = mase_performance.columns.set_levels(
-                ['$X^S$' if market == 0 else '$X^\{(S,O)}$' for market in mase_performance.columns.levels[2]],
+                ['$X^S$' if market == 0 else '$X^{(S,O)}$' for market in mase_performance.columns.levels[2]],
                 level=2)
             mase_performance = mase_performance.style.format(decimal='.', thousands=',', precision=4)
             with open(f'{args.target_path}/crypto_option_spot/mase_performance_{target}.txt', 'w') as \
@@ -168,71 +244,3 @@ if __name__ == '__main__':
             with open(f'{args.target_path}/crypto_option_spot/features_importance.txt', 'w') as \
                     features_importance_file:
                 features_importance_file.writelines(feature_importance_ranking.to_latex())
-    ####################################################################################################################
-    ## SVIX
-    ####################################################################################################################
-    if args.type == 'svix_rv_vrp_effect':
-        regression = mase_comparison['RV'][1]
-        freq = mase_comparison['RV'][-1]
-        chunks = pd.read_csv(f'{args.target_path}/crypto_option_spot/forecasts.csv', chunksize=1_000_000)
-        data = \
-            pd.concat(chunk.query('target == RV and regression == @regression and freq == @freq') for chunk in chunks)
-        data = data.rename(columns={'y_hat': 'forecast', 'y': 'values'})
-        data = data.set_index('timestamp')
-        data.index = pd.to_datetime(data.index, utc=True)
-        data = pd.pivot_table(data=data, columns=['underlying_name', 'target', 'D'], values=['values', 'forecast'],
-                              index='timestamp')
-        svix = pd.read_csv(f'{args.target_path}/crypto_option_spot/svix.csv', index_col='index')
-        svix['svix'] = svix['svix']/100
-        svix['timestamp'] = pd.to_datetime(svix['timestamp'], utc=True)
-        svix = svix.set_index(['aggregated', 'underlying_name', 'D', 'timestamp'])
-        svix_agg = \
-            pd.concat([svix.xs(1, axis=0, level=0,
-                               drop_level=False).droplevel(axis=0, level=1).assign(underlying_name=underlying_name)
-                       for underlying_name in SYMBOLS]).set_index('underlying_name', append=True)
-        svix_agg = svix_agg.swaplevel(-1, 1).swaplevel(-1, 2)
-        svix_non_agg = svix.xs(0, axis=0, level=0, drop_level=False)
-        svix = pd.concat([svix_agg, svix_non_agg]).reset_index()
-        ################################################################################################################
-        ## VRP
-        ################################################################################################################
-        rv = data.xs('forecast', axis=1, level=0).xs('RV', axis=1, level=1)
-        rv = rv.resample(best_model_tags[-1]).sum().replace(0, np.nan)
-        rv.columns = rv.columns.set_levels(rv.columns.levels[-1].str.lower(), level=-1).dropna()
-        if os.path.exists(f'{args.target_path}/crypto_option_spot/vrp.csv'):
-            vrp = \
-                pd.merge(svix, rv.unstack().rename('rv').dropna().reset_index(),
-                         on=['underlying_name', 'D', 'timestamp'], how='right')
-            vrp['vrp'] = vrp['svix'] - vrp['rv']
-            vrp = vrp.set_index(['aggregated', 'underlying_name', 'D', 'timestamp'])
-        else:
-            svix['timestamp'] = pd.to_datetime(svix['timestamp'], utc=pytz.UTC)
-            svix = svix.set_index(['aggregated', 'timestamp'])
-            vrp = dict()
-            for aggregated, underlying_name in list(product([False, True], list(pairs_order.categories))):
-                tmp_svix = svix.xs(int(aggregated), level=0, axis=0)
-                if aggregated:
-                    if 'agg_svix' not in vars():
-                        agg_svix = tmp_svix.drop('underlying_name', axis=1)
-                        agg_svix = pd.pivot_table(agg_svix.reset_index(), columns='D', values='svix', index='timestamp')
-                        agg_svix.index = pd.to_datetime(agg_svix.index, utc=pytz.UTC)
-                    vrp[(int(aggregated), underlying_name)] = \
-                        agg_svix.reindex(rv.index).subtract(rv[underlying_name].values).dropna()
-                else:
-                    tmp_svix = pd.pivot_table(tmp_svix.reset_index(), columns=['underlying_name', 'D'], values='svix',
-                                              index='timestamp')
-                    tmp_svix.index = pd.to_datetime(tmp_svix.index, utc=pytz.UTC)
-                    vrp[(int(aggregated), underlying_name)] = \
-                        tmp_svix.xs(underlying_name, axis=1,
-                                    level=0).reindex(rv.index).subtract(rv[underlying_name].values)
-                vrp[(int(aggregated), underlying_name)] = \
-                    vrp[(int(aggregated), underlying_name)].dropna(axis=1, how='all').dropna()
-                vrp[(int(aggregated), underlying_name)] = \
-                    pd.DataFrame(vrp[(int(aggregated), underlying_name)].unstack()).rename(columns={0: 'vrp'})
-                vrp[(int(aggregated), underlying_name)] = \
-                    vrp[(int(aggregated), underlying_name)].assign(underlying_name=underlying_name,
-                                                                   aggregated=int(aggregated))
-            vrp_0 = pd.concat([vrp[(0, symbol)] for symbol in pairs_order.categories])
-            vrp_1 = pd.concat([vrp[(1, symbol)] for symbol in pairs_order.categories])
-            vrp = pd.concat([vrp_0, vrp_1])
-            vrp.to_csv(f'{args.target_path}/crypto_option_spot/vrp.csv')

@@ -105,11 +105,11 @@ def collect_fast(query: pl.LazyFrame) -> pl.DataFrame:
         return query.collect()
 
 
-def spot_bars(paths: list) -> pl.LazyFrame:
-    """Last mid price of every SPOT_FREQ bar of a set of spot files (bars labelled by their start)."""
+def spot_bars(paths: list, freq: str = SPOT_FREQ) -> pl.LazyFrame:
+    """Last mid price of every freq bar of a set of spot files (bars labelled by their start)."""
     spot = pl.scan_parquet(paths).select([pl.col('timestamp').cast(pl.Datetime('ms')), pl.col('mid_price[0]').alias('mid')])
     spot = spot.filter((pl.col('mid') > 0) & in_sample())
-    return spot.group_by(pl.col('timestamp').dt.truncate(SPOT_FREQ).alias('bar')).agg(
+    return spot.group_by(pl.col('timestamp').dt.truncate(freq).alias('bar')).agg(
         pl.col('mid').sort_by('timestamp').last(), pl.col('timestamp').max().alias('last_update'))
 
 class EDA:
@@ -269,6 +269,181 @@ class EDA:
                   r'\label{tab:data_summary_spot}', r'\end{table}']
         return '\n'.join(lines) + '\n'
 
+    ####################################################################################################################
+    ## Robustness tables of the review: coverage (Q_5), liquidity (Q_7), data cleaning (Q_9), RV signature (Q_8)
+    ####################################################################################################################
+    def _option_paths(self, pair: str) -> list:
+        return sorted(path for year in YEARS for path in sample_files(Path(f'{self._target_path}/{pair}/{year}/options')))
+
+    def _spot_paths(self, pair: str) -> list:
+        return sorted(path for year in YEARS for path in sample_files(Path(f'{self._target_path}/{pair}/{year}/spot')))
+
+    def coverage(self) -> pd.DataFrame:
+        """Q_5: first and last date with spot and option data of every pair, number of days with option data and, when
+        crypto_option_spot/forecasts.parquet exists, the out-of-sample forecast period of every pair, horizon and
+        feature set (the training window of the first forecast ends where it starts)."""
+        rows = []
+        for pair in OPTION_PAIRS:
+            spot_days = [date.fromisoformat(Path(p).name[:10]) for p in self._spot_paths(pair)]
+            option_days = [date.fromisoformat(Path(p).name[:10]) for p in self._option_paths(pair)]
+            rows.append(dict(pair=pair, spot_first=min(spot_days, default=None), spot_last=max(spot_days, default=None),
+                             options_first=min(option_days, default=None),
+                             options_last=max(option_days, default=None), option_days=len(option_days)))
+        out = pd.DataFrame(rows)
+        forecasts = Path(f'{self._target_path}/crypto_option_spot/forecasts.parquet')
+        if forecasts.exists():
+            periods = (pl.scan_parquet(forecasts).filter(pl.col('underlying_name').is_in(OPTION_PAIRS)
+                                                         & pl.col('regression').is_in(['lightgbm', 'mlp']))
+                       .group_by(['underlying_name', 'D', 'market'])
+                       .agg(pl.col('timestamp').min().alias('oos_first'), pl.col('timestamp').max().alias('oos_last'))
+                       .collect().to_pandas())
+            periods['market'] = periods['market'].map({0: 'X^S', 1: 'X^(S,O)'})
+            periods = periods.pivot_table(index=['underlying_name', 'D'], columns='market',
+                                          values=['oos_first', 'oos_last'], aggfunc='first')
+            periods.columns = [f'{a}_{b}' for a, b in periods.columns]
+            out = out.merge(periods.reset_index().rename(columns={'underlying_name': 'pair'}), on='pair', how='left')
+        return out
+
+    def _option_quality_query(self, paths: list) -> pl.LazyFrame:
+        chain = pl.scan_parquet(paths)
+        names = chain.collect_schema().names()
+        chain = chain.filter(in_sample()).with_columns(pl.col('moneyness').neg())       # k = log(K/F)
+        days = (pl.col('expiration') - pl.col('timestamp')).dt.total_milliseconds() / 86_400_000
+        mid, spread = pl.col('mid_price'), pl.col('spread')
+        bid, ask = mid - spread / 2, mid + spread / 2
+        sizes = (pl.col('bid_amount') > 0) & (pl.col('ask_amount') > 0) if 'bid_amount' in names else pl.lit(True)
+        valid = mid.is_not_null() & (mid > 0) & (bid > 0) & (spread >= 0) & sizes
+        maturity = pl.when(days < 1).then(pl.lit('0DTE')).when(days < 7).then(pl.lit('<7d')) \
+            .when(days < 30).then(pl.lit('7-30d')).otherwise(pl.lit('>30d'))
+        category = pl.sum_horizontal([(pl.col('moneyness') > b).cast(pl.Int8) for b in MONEYNESS_LOG_BINS])
+        stale = (mid == mid.shift().over('symbol')) & (pl.col('timestamp').dt.date() ==
+                                                       pl.col('timestamp').shift().over('symbol').dt.date())
+        chain = chain.sort(['symbol', 'timestamp']).with_columns(
+            maturity.alias('maturity'), category.alias('category'), valid.alias('valid'), stale.alias('stale'),
+            ((pl.col('bid_amount') + pl.col('ask_amount')) / 2 if 'bid_amount' in names else pl.lit(None))
+            .alias('quoted_size'), (spread / mid).alias('relative_spread'), days.alias('days'))
+        return chain.group_by(['type', 'maturity', 'category']).agg(
+            pl.len().alias('n'), pl.col('valid').sum().alias('n_valid'),
+            pl.col('relative_spread').filter(pl.col('valid')).sum().alias('rel_spread_sum'),
+            pl.col('quoted_size').filter(pl.col('valid')).sum().alias('size_sum'),
+            mid.is_null().sum().alias('n_missing_mid'), (bid <= 0).sum().alias('n_zero_bid'),
+            (spread < 0).sum().alias('n_crossed'), (pl.col('days') <= 0).sum().alias('n_expired'),
+            pl.col('stale').sum().alias('n_stale'), pl.col('timestamp').n_unique().alias('n_snapshots_batch'))
+
+    def option_quality(self) -> pd.DataFrame:
+        """Q_7 and Q_9, per pair, option type, maturity bucket and moneyness category: observations, share of valid
+        two-sided quotes (positive bid, non-negative spread, positive sizes), mean relative spread and quoted size of
+        the valid quotes, and the shares of missing mid prices, zero bids, crossed quotes, expired contracts and stale
+        quotes (mid unchanged since the contract's previous snapshot of the same day). No traded notional or open
+        interest is available in the chain snapshots."""
+        frames = []
+        for pair in OPTION_PAIRS:
+            paths = self._option_paths(pair)
+            if not paths:
+                continue
+            parts = pl.concat([collect_fast(self._option_quality_query(paths[i:i + FILES_PER_BATCH]))
+                               for i in range(0, len(paths), FILES_PER_BATCH)])
+            parts = parts.group_by(['type', 'maturity', 'category']).agg(pl.all().exclude(
+                ['type', 'maturity', 'category']).sum()).to_pandas()
+            parts['pair'] = pair
+            frames.append(parts)
+        out = pd.concat(frames, ignore_index=True)
+        out['moneyness'] = [(LABELS[::-1] if t == 'call' else LABELS)[int(c)] if pd.notna(c) else None
+                            for t, c in zip(out['type'], out['category'])]
+        out['share_valid'] = out['n_valid'] / out['n']
+        out['mean_relative_spread'] = out['rel_spread_sum'] / out['n_valid']
+        out['mean_quoted_size'] = out['size_sum'] / out['n_valid']
+        for column in ['missing_mid', 'zero_bid', 'crossed', 'expired', 'stale']:
+            out[f'share_{column}'] = out[f'n_{column}'] / out['n']
+        return out.drop(columns=['category', 'rel_spread_sum', 'size_sum', 'n_snapshots_batch'])
+
+    def spot_cleaning(self) -> pd.DataFrame:
+        """Q_9, spot: days, days with fewer than MIN_BARS_PER_DAY 5-minute returns (left out of Table 1), share of
+        missing 5-minute bars and longest gap between two prices."""
+        rows = []
+        for pair in OPTION_PAIRS:
+            paths = self._spot_paths(pair)
+            if not paths:
+                continue
+            bars = pl.concat([collect_fast(spot_bars(paths[i:i + FILES_PER_BATCH]))
+                              for i in range(0, len(paths), FILES_PER_BATCH)]).sort('bar')
+            per_day = bars.group_by(pl.col('bar').dt.date()).agg(pl.len().alias('n'))
+            rows.append(dict(pair=pair, days=per_day.height,
+                             short_days=int((per_day['n'] < MIN_BARS_PER_DAY).sum()),
+                             share_missing_bars=1 - bars.height / (per_day.height * BARS_PER_DAY),
+                             longest_gap_minutes=bars['bar'].diff().max().total_seconds() / 60
+                             if bars.height > 1 else None))
+        return pd.DataFrame(rows)
+
+    def signature(self, intervals=('1m', '5m', '15m', '30m', '1h')) -> pd.DataFrame:
+        """Q_8: volatility signature, the mean daily RV (x 10^4) of every pair computed from returns sampled at each
+        interval (last mid price of every bar); a flat signature from 5 minutes on supports the 5-minute choice."""
+        rows = []
+        for pair in OPTION_PAIRS:
+            paths = self._spot_paths(pair)
+            if not paths:
+                continue
+            for interval in intervals:
+                bars = pl.concat([collect_fast(spot_bars(paths[i:i + FILES_PER_BATCH], interval))
+                                  for i in range(0, len(paths), FILES_PER_BATCH)])
+                bars = bars.sort(['bar', 'last_update']).group_by('bar', maintain_order=True).last()
+                daily = bars.select('bar', pl.col('mid').log().diff().pow(2).alias('r2')).drop_nulls() \
+                    .group_by(pl.col('bar').dt.date()).agg(pl.col('r2').sum())
+                rows.append(dict(pair=pair, interval=interval, mean_daily_rv=float(daily['r2'].mean()) * RV_SCALE))
+        return pd.DataFrame(rows)
+
+    def robustness(self) -> None:
+        folder = f'{self._target_path}/crypto_option_spot'
+        coverage = self.coverage()
+        coverage.to_csv(f'{folder}/data_coverage.csv', index=False)
+        table = coverage[['pair', 'spot_first', 'spot_last', 'options_first', 'options_last', 'option_days']] \
+            .drop_duplicates('pair').assign(pair=lambda x: x['pair'].map(pair_label))
+        oos = [c for c in coverage.columns if c.startswith('oos_first')]
+        if oos:                                     # first out-of-sample forecast of each pair (any horizon)
+            first = coverage.groupby('pair')[oos].min().min(axis=1).dt.date.rename('first forecast')
+            table = table.merge(first.rename(index=pair_label), left_on='pair', right_index=True, how='left')
+        table.columns = ['Pair', 'Spot from', 'Spot to', 'Options from', 'Options to', 'Option days'] + \
+            (['First forecast'] if oos else [])
+        write_file(f'{folder}/data_coverage.tex', table.to_latex(index=False, na_rep='--'))
+        quality = self.option_quality()
+        quality.to_csv(f'{folder}/option_quality.csv', index=False)
+        by_maturity = quality.groupby(['pair', 'maturity']).apply(lambda g: pd.Series({
+            'Observations': g['n'].sum(), 'Valid two-sided (\\%)': 100 * g['n_valid'].sum() / g['n'].sum(),
+            'Relative spread (\\%)': 100 * (g['mean_relative_spread'] * g['n_valid']).sum() / g['n_valid'].sum(),
+            'Quoted size': (g['mean_quoted_size'] * g['n_valid']).sum() / g['n_valid'].sum(),
+            'Stale (\\%)': 100 * g['n_stale'].sum() / g['n'].sum(), 'Crossed (\\%)': 100 * g['n_crossed'].sum() / g['n'].sum(),
+            'Zero bid (\\%)': 100 * g['n_zero_bid'].sum() / g['n'].sum()}), include_groups=False)
+        by_maturity = by_maturity.reset_index().assign(pair=lambda x: x['pair'].map(pair_label))
+        by_maturity['Observations'] = by_maturity['Observations'].astype(int).map('{:,}'.format)
+        write_file(f'{folder}/option_quality.tex', by_maturity.rename(columns={'pair': 'Pair', 'maturity': 'Maturity'})
+                   .to_latex(index=False, float_format='%.2f').replace('<7d', '$<$7d').replace('>30d', '$>$30d'))
+        spot = self.spot_cleaning()
+        spot.to_csv(f'{folder}/spot_cleaning.csv', index=False)
+        write_file(f'{folder}/spot_cleaning.tex', spot.assign(pair=spot['pair'].map(pair_label)).rename(columns={
+            'pair': 'Pair', 'days': 'Days', 'short_days': 'Days with $<$144 returns',
+            'share_missing_bars': 'Missing 5-min bars (share)', 'longest_gap_minutes': 'Longest gap (min)'})
+                   .to_latex(index=False, float_format='%.4f'))
+        signature = self.signature()
+        signature.to_csv(f'{folder}/rv_signature.csv', index=False)
+        wide = signature.pivot(index='interval', columns='pair', values='mean_daily_rv')
+        wide = wide.reindex([i for i in ['1m', '5m', '15m', '30m', '1h'] if i in wide.index])
+        wide.columns.name, wide.index.name = None, 'Interval'
+        write_file(f'{folder}/rv_signature.tex', wide.rename(columns=pair_label).to_latex(float_format='%.2f'))
+        # signature plot, in plotly like the other figures of the paper
+        import plotly.graph_objects as go
+        import plotly.express as px
+        fig = go.Figure()
+        for i, pair in enumerate(wide.columns):
+            fig.add_trace(go.Scatter(x=list(wide.index), y=wide[pair], mode='lines+markers', name=pair_label(pair),
+                                     line=dict(color=px.colors.qualitative.Plotly[i], width=3), marker=dict(size=9)))
+        fig.update_layout(width=900, height=600, paper_bgcolor='white', plot_bgcolor='white', font=dict(size=18),
+                          xaxis_title='Sampling interval', yaxis_title='Mean daily RV (×10<sup>-4</sup>)',
+                          legend=dict(orientation='h', yanchor='top', y=-0.18, xanchor='center', x=.5))
+        fig.update_xaxes(showline=True, linewidth=2, linecolor='black', showgrid=False)
+        fig.update_yaxes(showline=True, linewidth=2, linecolor='black', showgrid=False)
+        fig.write_image(f'{folder}/rv_signature.pdf', format='pdf')
+        print(f'[EXPORT]: coverage, option quality, spot cleaning and RV signature tables exported to {folder}.')
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Script generating all performance tables.')
@@ -276,12 +451,15 @@ if __name__ == '__main__':
                         default='../data_centre')
     parser.add_argument('--cpu_count', type=int, default=None,
                         help='Number of CPUs polars may use (default: all the CPUs it can see).')
-    parser.add_argument('--table', type=str, default='both', choices=['option', 'spot', 'both'],
-                        help='Summary table(s) to export.')
+    parser.add_argument('--table', type=str, default='both', choices=['option', 'spot', 'both', 'robustness', 'all'],
+                        help='Summary table(s) to export; robustness: coverage (Q_5), option liquidity and data '
+                             'quality (Q_7, Q_9), spot cleaning (Q_9) and RV signature (Q_8).')
     args = parser.parse_args()
     print(f'polars uses {pl.thread_pool_size()} thread(s)', flush=True)
     eda_obj = EDA(target_path=args.target_path)
-    if args.table in ('option', 'both'):
+    if args.table in ('option', 'both', 'all'):
         eda_obj.summary(options=True)
-    if args.table in ('spot', 'both'):
+    if args.table in ('spot', 'both', 'all'):
         eda_obj.summary(options=False)
+    if args.table in ('robustness', 'all'):
+        eda_obj.robustness()

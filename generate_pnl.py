@@ -21,10 +21,25 @@ import polars as pl
 from scipy.stats import norm
 from generate_mase_best_models import select_best_models
 from constants import LOW_ATM_MONEYNESS, HIGH_ATM_MONEYNESS, N_TRIALS, N_JOBS, DAYS_CONVERTER, VOL_REGIMES, \
-                       TITLE_FONT_SIZE, LABEL_AXIS_FONT_SIZE, WIDTH, HEIGHT, D_HORIZONS
-DERIBIT_FEE_PREMIUM_PCT = 0.125
-BINANCE_TF = 0.001
-MIN_FEE_BPS_UNDERLYING = 0.0006
+                       TITLE_FONT_SIZE, LABEL_AXIS_FONT_SIZE, WIDTH, HEIGHT, D_HORIZONS, BINANCE_TF, \
+                       DERIBIT_OPTION_FEE_UNDERLYING, DERIBIT_OPTION_FEE_CAP, NEAR_ATM_LOG_MONEYNESS
+# Fees are one-way: every trade, entry and exit alike, pays them once (Q_46, Q_47, Q_48).
+#   spot: BINANCE_TF (0.1%) of the traded notional;
+#   options: per leg, min(DERIBIT_OPTION_FEE_CAP x option price, DERIBIT_OPTION_FEE_UNDERLYING x underlying price)
+#   (Deribit: 0.03% of the underlying, capped at 12.5% of the option price), in USD; the straddle's fee is the sum of
+#   its two legs' fees divided by the straddle price.
+# A chain whose median mid price is below this share of the underlying price is quoted in coin (inverse options):
+# its prices are converted to USD(T) (mid x underlying price) before any return or fee is computed.
+COIN_QUOTE_THRESHOLD = 1e-4
+# --selection holdout (Q_26): the models are selected on the forecasts realized during the first SELECTION_MONTHS
+# months of forecasts, and the backtest starts after them.
+SELECTION_MONTHS = 6
+# --capital margin (Q_54): a short straddle ties up its premium plus, per leg, the Deribit initial margin
+# max(MARGIN_SHORT[0] - OTM amount / S, MARGIN_SHORT[1]) x S; a long straddle ties up its premium.
+MARGIN_SHORT = (.15, .10)
+# aggregated level of the contract-specific signal (--signal contract, Q_51, Q_52): each straddle compares its own
+# implied volatility with the forecast volatility, instead of Crypto SVIX
+CONTRACT_AGGREGATION = 2
 # Share of the quoted bid-ask spread paid on each trade. P&L is measured mid to mid, so buying at the ask or selling at
 # the bid costs half the spread; a round trip costs one full spread.
 SPREAD_COST_SHARE = 0.5
@@ -41,19 +56,21 @@ HOLD_SIGNAL_BAR = 1
 # EXECUTION_LAG_BARS bars later (0 = filled at the price of the bar the signal is computed on).
 EXECUTION_LAG_BARS = 1
 # svix.parquet stores the Crypto SVIX as an annualised volatility (generate_svix.py takes the square root), while the
-# RV forecasts are annualised variances. True: the variance risk premium is computed volatility minus volatility,
-# i.e. svix - sqrt(annualised RV forecast). False: the old behaviour (svix minus the variance forecast).
+# RV forecasts are annualised variances. True: the signal is the SVIX-based volatility spread VS = svix - sqrt(annualised
+# RV forecast) (an empirical signal related to, not an estimate of, the volatility risk premium; Q_60). False: the old
+# behaviour (svix minus the variance forecast).
 VRP_IN_VOLATILITY = True
 # Every (target, pair, horizon D) trades the forecasts of its own best (regression, freq), chosen by
 # generate_mase_best_models.select_best_models: lowest out-of-sample MASE averaged over X^S and X^(S,O), scored on the
 # timestamps where both markets have a forecast (a (pair, D) without any is chosen on X^S alone).
-# True: the MASE is measured over the whole forecast sample, backtest period included (the choice then uses data of the
-# period it is tested on). False: only forecasts whose outcome is realised before --start_date are scored
-# (t + D <= --start_date), so the choice uses no data of the backtest period.
-SELECT_MODELS_ON_WHOLE_SAMPLE = True
+# --selection whole (default): the MASE is measured over the whole forecast sample, backtest period included (the choice
+# then uses data of the period it is tested on). --selection holdout: only forecasts whose outcome is realised in the
+# first SELECTION_MONTHS months are scored, and the backtest starts after them (Q_26).
 # The strategies run on this bar grid. A forecast of a coarser frequency, made at t, is carried forward over the bars
-# of its own period (a 1h forecast made at 10:00 is used at 10:00, 10:15, 10:30 and 10:45): it is built from the
-# features of the bar starting at t, exactly like the 15min forecast made at t, so this uses no future information.
+# of its own period (a 1h forecast made at 10:00 is used at 10:00, 10:15, 10:30 and 10:45). Every forecast made at t uses
+# only information from before t: all features are on the 15-minute grid whatever the sampling frequency, the spot
+# features are lags and the option features are shifted by one bar (generate_features.py), so a forecast is never
+# used before it is available (Q_43). Signals are lagged by a further bar (lagged_signal) and filled one bar later.
 TRADING_FREQ = '15min'
 # Forecasts, realised values and Crypto SVIX are loaded from this many days before --start_date: the RV filter needs
 # the realised value of D days earlier (up to 30) and its normalisation the average over the previous D-day period, so
@@ -157,8 +174,11 @@ def objective_daily(trial: optuna.trial.Trial, **kwargs) -> float:
             option_chain_data = option_chain_data.sort(['symbol', 'aggregated', 'market', 'timestamp'])
             option_chain_data = \
                 option_chain_data.group_by(['symbol', 'aggregated', 'market', 'timestamp'], maintain_order=True)
-            option_chain_data = option_chain_data.agg([pl.col('mid_price').sum(), pl.col('spread').sum(),
-                                                       pl.col('transaction_fees').sum()]+
+            # straddle prices in USD(T) (Q_48)
+            option_chain_data = option_chain_data.agg([pl.col('mid_usd').sum().alias('mid_price'),
+                                                       pl.col('spread_usd').sum().alias('spread'),
+                                                       (pl.col('fee_usd').sum() / pl.col('mid_usd').sum())
+                                                       .alias('transaction_fees')]+
                                                       [pl.col(d).last() for d in available_ds] +
                                                       [pl.col(f'eligible_{d}').last() for d in available_ds])
             option_chain_data = \
@@ -361,39 +381,67 @@ def paired_straddles(straddle_data: pl.LazyFrame) -> pd.DataFrame:
     """Today's straddles (both legs quoted at the bar), one row per straddle and bar, before any moneyness filter."""
     horizons = list(EXPIRY_WINDOWS)
     out = straddle_data.filter(pl.len().over(['symbol', 'timestamp']) == 2).group_by(['symbol', 'timestamp'])
-    out = out.agg([pl.col('mid_price').sum(), pl.col('spread').sum(), pl.col('transaction_fees').sum(),
-                   pl.col('moneyness').first()] + [pl.col(f'eligible_{D}').all() for D in horizons])
+    out = out.agg([pl.col('mid_price').sum(), pl.col('spread').sum(), pl.col('mid_usd').sum(),
+                   # the straddle's fee: both legs' fees over the straddle price (Q_47)
+                   (pl.col('fee_usd').sum() / pl.col('mid_usd').sum()).alias('transaction_fees'),
+                   pl.col('moneyness').first(), pl.col('tau').first(), pl.col('underlying_price').first()] +
+                  [pl.col(f'eligible_{D}').all() for D in horizons])
     return out.sort(['symbol', 'timestamp']).collect().to_pandas()
 
 
+def straddle_delta(mid_usd: pd.DataFrame, spot: pd.DataFrame, tau: pd.DataFrame, k: pd.DataFrame) -> pd.DataFrame:
+    """Black-Scholes delta (r = 0) of a straddle per unit of underlying, 2 N(d1) - 1, with the volatility implied by
+    the straddle price through the near-ATM approximation price = sqrt(2 / pi) S sigma sqrt(tau)."""
+    with np.errstate(invalid='ignore', divide='ignore'):
+        root_tau = np.sqrt(tau.where(tau > 0))
+        sigma = (mid_usd / (np.sqrt(2 / np.pi) * spot * root_tau)).clip(.05, 5.)
+        d1 = (-k + .5 * sigma ** 2 * tau) / (sigma * root_tau)
+    return pd.DataFrame(2 * norm.cdf(d1) - 1, index=mid_usd.index, columns=mid_usd.columns)
+
+
 def horizon_hold_pnl(straddles: pd.DataFrame, signals: pd.DataFrame, tranches: list, lower_bound: float,
-                     upper_bound: float, target: str) -> pd.DataFrame:
+                     upper_bound: float, target: str, contract: dict = None, delta_hedge: bool = False,
+                     capital: str = 'premium', diagnostics: list = None) -> pd.DataFrame:
     """Second-moment strategy with positions held over the forecasting horizon.
     A tranche is opened every day for each horizon D: the straddles inside the calibrated moneyness band and inside
     the expiry window of D at bar HOLD_SIGNAL_BAR, equally weighted, long or short according to the day's signal. It
     is closed HOLDING_DAYS[D] days later at the same bar. Open tranches are marked on every bar, including the move
     from the previous day's last quote to today's first one. The P&L of a horizon is the sum of its open tranches,
-    each with weight 1 / HOLDING_DAYS[D]. Entry and exit each pay the transaction fee / the bid-ask spread.
+    each with weight 1 / HOLDING_DAYS[D]; every tranche keeps its own entry prices and weights, so overlapping
+    tranches of the same contract are tracked separately (Q_53). Entry and exit each pay the transaction fee / the
+    bid-ask spread. Prices are in USD(T) (inverse options converted with the underlying price).
+    contract (Q_51, Q_52): dict(forecast_vol, filter), both indexed by bar with columns (D, market); adds the
+    aggregated level CONTRACT_AGGREGATION, where each straddle is sold (bought) when its own implied volatility is
+    above (below) the forecast volatility.
+    delta_hedge (Q_50, Q_64): the delta of every straddle is hedged with the underlying at every bar (Black-Scholes
+    delta at the straddle's implied volatility); the hedge P&L and, with transaction fees, its spot fees are added.
+    capital (Q_54): 'premium' (returns on the premium) or 'margin' (a short straddle's returns on its premium plus
+    the initial margin of its two legs).
+    diagnostics (Q_59): a list to which one record per new tranche is appended.
     `tranches` is the list of open tranches; it is updated in place.
     Returns the bar-level P&L in the layout the rest of the script expects."""
     horizons = signals.columns.get_level_values('D').unique().tolist()
     markets = signals.columns.get_level_values('market').unique().tolist()
     aggregations = signals.index.get_level_values('aggregated').unique().tolist()
+    all_aggregations = aggregations + ([CONTRACT_AGGREGATION] if contract is not None else [])
     bars = pd.DatetimeIndex(naive_utc(signals.index.get_level_values('timestamp').unique().sort_values()))
     signal_bar = HOLD_SIGNAL_BAR                            # the bar the decision is taken on
     fill_bar = signal_bar + EXECUTION_LAG_BARS              # the bar whose price the order is filled at
     entry = fill_bar + 1                                    # the first bar on which the position earns a return
     straddles = straddles.assign(timestamp=naive_utc(straddles['timestamp']))
+
     def wide(column):
         return straddles.pivot(index='timestamp', columns='symbol', values=column).reindex(bars)
-    mid = wide('mid_price') if len(straddles) else pd.DataFrame(index=bars)
-    mid = mid.where(mid > 0)
-    fee = {'tc': wide('transaction_fees') if len(straddles) else pd.DataFrame(index=bars),
-           'basc': (SPREAD_COST_SHARE * wide('spread') / mid) if len(straddles) else pd.DataFrame(index=bars)}
+    empty = pd.DataFrame(index=bars)
+    mid = wide('mid_usd').where(lambda x: x > 0) if len(straddles) else empty
+    spot = wide('underlying_price') if len(straddles) else empty
+    delta = straddle_delta(mid, spot, wide('tau'), wide('moneyness')) if len(straddles) and delta_hedge else empty
+    fee = {'tc': wide('transaction_fees') if len(straddles) else empty,
+           'basc': (SPREAD_COST_SHARE * wide('spread') / wide('mid_price')) if len(straddles) else empty}
     columns = pd.MultiIndex.from_product([[f'{prefix}_{D}' for D in horizons
                                            for prefix in ['returns', 'returns_tc', 'returns_basc']], markets],
                                          names=[None, 'market'])
-    pnl_today = dict([(a, pd.DataFrame(0., index=bars, columns=columns)) for a in aggregations])
+    pnl_today = dict([(a, pd.DataFrame(0., index=bars, columns=columns)) for a in all_aggregations])
     # the held signal of each aggregation at the entry bar, looked up by time (not by row position)
     entry_signal = dict()
     for a in aggregations:
@@ -406,33 +454,82 @@ def horizon_hold_pnl(straddles: pd.DataFrame, signals: pd.DataFrame, tranches: l
     if len(bars) > entry and len(straddles):
         at_signal_bar = straddles[straddles['timestamp'] == bars[signal_bar]].set_index('symbol')
         in_band = at_signal_bar['moneyness'].between(lower_bound, upper_bound) & (at_signal_bar['mid_price'] > 0)
+        if contract is not None:
+            def at_signal(frame):
+                frame = frame[~frame.index.duplicated(keep='last')].copy()
+                frame.index = pd.DatetimeIndex(naive_utc(frame.index))
+                return frame.reindex(bars).iloc[signal_bar]
+            forecast_vol, contract_filter = at_signal(contract['forecast_vol']), at_signal(contract['filter'])
+            with np.errstate(invalid='ignore', divide='ignore'):
+                own_iv = at_signal_bar['mid_usd'] / (np.sqrt(2 / np.pi) * at_signal_bar['underlying_price']
+                                                     * np.sqrt(at_signal_bar['tau']))
         for D in horizons:
             symbols = at_signal_bar.index[in_band & at_signal_bar[f'eligible_{D}'].astype(bool)].tolist()
             fill_mid = mid.reindex(columns=symbols).iloc[fill_bar]
             symbols = fill_mid.index[fill_mid.notna()].tolist()   # no quote at the fill bar: not traded
             signs = dict([((a, m), float(entry_signal[a][(D, m)])) for a in aggregations for m in markets])
             signs = dict([(key, 0. if np.isnan(value) else value) for key, value in signs.items()])
-            if len(symbols) == 0 or not any(signs.values()):
+            if contract is not None and symbols:
+                for m in markets:
+                    level, active = forecast_vol.get((D, m), np.nan), contract_filter.get((D, m), 0)
+                    sign = -np.sign(own_iv.reindex(symbols) - level) * (0 if pd.isna(active) else active)
+                    signs[(CONTRACT_AGGREGATION, m)] = sign.fillna(0.)
+            if len(symbols) == 0 or not any(np.any(np.asarray(v) != 0) for v in signs.values()):
                 continue
-            tranches.append(dict(D=D, symbols=symbols, signs=signs, last_mid=None, new=True,
-                                 entry_mid=mid.reindex(columns=symbols).iloc[fill_bar],
+            entry_mid = mid.reindex(columns=symbols).iloc[fill_bar]
+            k_fill = at_signal_bar['moneyness'].reindex(symbols)
+            spot_fill = spot.reindex(columns=symbols).iloc[fill_bar]
+            if capital == 'margin':
+                otm_call, otm_put = np.maximum(np.exp(k_fill) - 1, 0), np.maximum(1 - np.exp(k_fill), 0)
+                margin = spot_fill * (np.maximum(MARGIN_SHORT[0] - otm_call, MARGIN_SHORT[1]) +
+                                      np.maximum(MARGIN_SHORT[0] - otm_put, MARGIN_SHORT[1]))
+                short_scale = entry_mid / (entry_mid + margin)
+            else:
+                short_scale = pd.Series(1., index=symbols)
+            tranches.append(dict(D=D, symbols=symbols, signs=signs, last_mid=None, new=True, entry_mid=entry_mid,
+                                 short_scale=short_scale, last_spot=None, last_delta=None,
                                  exit_time=bars[fill_bar] + pd.Timedelta(days=HOLDING_DAYS[D]),
                                  entry_fee=dict([(name, fee[name].reindex(columns=symbols).iloc[entry])
                                                  for name in fee])))
+            if diagnostics is not None:
+                straddle_rows = at_signal_bar.loc[symbols]
+                for (a, m), sign in signs.items():
+                    sign = np.asarray(sign, dtype=float) * np.ones(len(symbols))
+                    diagnostics.append(dict(
+                        timestamp=bars[fill_bar], D=D, aggregated=a, market=m, n_straddles=len(symbols),
+                        long_share=np.mean(sign > 0), short_share=np.mean(sign < 0),
+                        premium_usd=float(straddle_rows['mid_usd'].mean()),
+                        abs_moneyness=float(straddle_rows['moneyness'].abs().mean()),
+                        days_to_expiry=float(straddle_rows['tau'].mean() * 360),
+                        relative_spread=float((straddle_rows['spread'] / straddle_rows['mid_price']).mean()),
+                        turnover=2 * np.mean(np.abs(sign)) / HOLDING_DAYS[D]))
     # ---- mark every open tranche on today's bars
     for tranche in list(tranches):
         D, symbols, weight = tranche['D'], tranche['symbols'], 1. / HOLDING_DAYS[tranche['D']]
         prices = mid.reindex(columns=symbols)
-        cost = dict([(name, pd.Series(0., index=bars)) for name in fee])
+        cost = dict([(name, pd.DataFrame(0., index=bars, columns=symbols)) for name in fee])
+        hedge = pd.DataFrame(0., index=bars, columns=symbols)
+        hedge_cost = pd.DataFrame(0., index=bars, columns=symbols)
         closed = False
+        if delta_hedge:
+            spots = spot.reindex(columns=symbols).ffill()
+            deltas = delta.reindex(columns=symbols).ffill()
         if tranche['new']:
             filled = prices.ffill()
             returns = filled.diff().div(tranche['entry_mid'], axis=1) if HOLD_SIMPLE_RETURNS \
                 else np.log(filled).diff()
             returns.iloc[:entry] = np.nan                       # the position starts at the signal bar's price
             for name in fee:
-                cost[name].iloc[entry] = np.nanmean(tranche['entry_fee'][name].to_numpy(dtype=float)) \
-                    if tranche['entry_fee'][name].notna().any() else 0.
+                entry_fee = tranche['entry_fee'][name]
+                cost[name].iloc[entry] = entry_fee.fillna(entry_fee.mean()).fillna(0.).to_numpy(dtype=float)
+            if delta_hedge:
+                hedge = (-deltas.shift() * spots.diff()).div(tranche['entry_mid'], axis=1)
+                hedge.iloc[:entry] = 0.
+                trades = deltas.diff().abs()
+                trades.iloc[:entry] = 0.
+                # the hedge is set at the fill bar and rebalanced at every bar from the entry bar on
+                trades.iloc[entry] = deltas.iloc[fill_bar].abs() + (deltas.iloc[entry] - deltas.iloc[fill_bar]).abs()
+                hedge_cost = (trades * spots * BINANCE_TF).div(tranche['entry_mid'], axis=1).fillna(0.)
             tranche['new'] = False
         else:
             previous = pd.DataFrame([tranche['last_mid'].reindex(symbols)],
@@ -441,6 +538,13 @@ def horizon_hold_pnl(straddles: pd.DataFrame, signals: pd.DataFrame, tranches: l
             returns = filled.diff().iloc[1:].div(tranche['entry_mid'], axis=1) if HOLD_SIMPLE_RETURNS \
                 else np.log(filled).diff().iloc[1:]
             exit_position = int(bars.searchsorted(tranche['exit_time']))
+            if delta_hedge:
+                previous_spot = pd.DataFrame([tranche['last_spot']], index=previous.index)
+                previous_delta = pd.DataFrame([tranche['last_delta']], index=previous.index)
+                spots_all = pd.concat([previous_spot, spots]).ffill()
+                deltas_all = pd.concat([previous_delta, deltas]).ffill()
+                hedge = (-deltas_all.shift() * spots_all.diff()).iloc[1:].div(tranche['entry_mid'], axis=1)
+                trades = deltas_all.diff().abs().iloc[1:]
             if exit_position < len(bars):                       # the tranche is closed today
                 exit_position = max(exit_position, 0)
                 returns.iloc[exit_position + 1:] = np.nan
@@ -449,18 +553,32 @@ def horizon_hold_pnl(straddles: pd.DataFrame, signals: pd.DataFrame, tranches: l
                     fees_now = fees_now.fillna(tranche['entry_fee'][name])
                     if HOLD_SIMPLE_RETURNS:                     # the exit cost in units of the entry price
                         fees_now = fees_now * (filled.iloc[exit_position + 1] / tranche['entry_mid'])
-                    cost[name].iloc[exit_position] = np.nanmean(fees_now.to_numpy(dtype=float)) \
-                        if fees_now.notna().any() else 0.
+                    cost[name].iloc[exit_position] = fees_now.fillna(0.).to_numpy(dtype=float)
+                if delta_hedge:
+                    hedge.iloc[exit_position + 1:] = 0.
+                    trades.iloc[exit_position + 1:] = 0.
+                    trades.iloc[exit_position] = deltas_all.iloc[exit_position].abs()   # the hedge is unwound
                 closed = True
-        tranche_return = returns.mean(axis=1).fillna(0.)        # equal-weighted across the tranche's straddles
+            if delta_hedge:
+                hedge_cost = (trades * spots * BINANCE_TF).div(tranche['entry_mid'], axis=1).fillna(0.)
+        returns = returns.fillna(0.)
+        hedge = hedge.fillna(0.)
         for (a, m), sign in tranche['signs'].items():
-            if sign == 0:
+            sign = sign.reindex(symbols).fillna(0.) if isinstance(sign, pd.Series) else \
+                pd.Series(float(sign), index=symbols)
+            if not (sign != 0).any():
                 continue
-            gross = sign * weight * tranche_return
+            # a short straddle's return on the capital it ties up (Q_54)
+            scale = sign.where(sign >= 0, sign * tranche['short_scale'].reindex(symbols).fillna(1.))
+            size = scale.abs()
+            gross = weight * (returns + hedge).mul(scale, axis=1).mean(axis=1)
             pnl_today[a][(f'returns_{D}', m)] += gross
-            pnl_today[a][(f'returns_tc_{D}', m)] += gross - abs(sign) * weight * cost['tc']
-            pnl_today[a][(f'returns_basc_{D}', m)] += gross - abs(sign) * weight * cost['basc']
+            pnl_today[a][(f'returns_tc_{D}', m)] += gross - weight * (cost['tc'] + hedge_cost).mul(size, axis=1).mean(axis=1)
+            pnl_today[a][(f'returns_basc_{D}', m)] += gross - weight * cost['basc'].mul(size, axis=1).mean(axis=1)
         tranche['last_mid'] = filled.iloc[-1]
+        if delta_hedge:
+            tranche['last_spot'] = spots.iloc[-1]
+            tranche['last_delta'] = deltas.iloc[-1]
         if closed:
             tranches.remove(tranche)
     out = pd.concat(pnl_today, names=['aggregated', 'timestamp'])
@@ -512,13 +630,15 @@ def return_straddle_table(data: pl.DataFrame, freq: str, underlying_price: pl.Da
                                     .over(['symbol', 'type']))))
     straddle_data = straddle_data.filter(non_expired_filter)
     straddle_data = straddle_data.with_columns(expiry_eligibility_expressions())
-    straddle_data = straddle_data.drop(['tau'])
     straddle_data = straddle_data.join(underlying_price.lazy(), on='timestamp', how='left')
+    ratio = straddle_data.select((pl.col('mid_price') / pl.col('underlying_price')).median()).collect().item()
+    coin = ratio is not None and ratio < COIN_QUOTE_THRESHOLD
+    mid_usd = pl.col('mid_price') * (pl.col('underlying_price') if coin else 1.)
+    fee_usd = pl.min_horizontal(pl.lit(DERIBIT_OPTION_FEE_CAP) * mid_usd,
+                                pl.lit(DERIBIT_OPTION_FEE_UNDERLYING) * pl.col('underlying_price'))
     straddle_data = straddle_data.with_columns([
-        pl.min_horizontal(
-            pl.lit(DERIBIT_FEE_PREMIUM_PCT),
-            (pl.lit(MIN_FEE_BPS_UNDERLYING) * pl.col('underlying_price') / pl.col('mid_price'))
-        ).alias('transaction_fees'),
+        mid_usd.alias('mid_usd'), fee_usd.alias('fee_usd'), (fee_usd / mid_usd).alias('transaction_fees'),
+        (pl.col('spread') * mid_usd / pl.col('mid_price')).alias('spread_usd'),
         (.5*(pl.col('spread')+pl.col('spread').shift().over(['symbol', 'type'])) /
          pl.col('mid_price')).alias('basc_fees')])
     return straddle_data
@@ -539,7 +659,7 @@ def return_spot_table(data: pl.DataFrame) -> pl.DataFrame:
                                                                    pl.col('mid_price').last(),
                                                                    pl.col('returns').sum())
     spot_data = spot_data.sort('timestamp')
-    spot_data = spot_data.with_columns([pl.lit(2 * BINANCE_TF).alias('transaction_fees'),
+    spot_data = spot_data.with_columns([pl.lit(BINANCE_TF).alias('transaction_fees'),          # one-way (Q_46)
                                         (SPREAD_COST_SHARE * .5*(pl.col('spread')+pl.col('spread').shift()) /
                                          pl.col('mid_price')).alias('basc_fees')])
     return spot_data
@@ -587,7 +707,8 @@ PAPER_PAIRS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT']
 PAPER_HORIZONS = ['1D', '1W', '1M']
 PAPER_REGIMES = ['all', 'low', 'normal', 'high']           # 'all': unconditional
 # strategy -> (target, aggregated): first moment, second moment on aggregated and on non-aggregated Crypto SVIX
-PAPER_STRATEGIES = {'first': ('returns', ''), 'second': ('RV', '1'), 'second_non_aggregated': ('RV', '0')}
+PAPER_STRATEGIES = {'first': ('returns', ''), 'second': ('RV', '1'), 'second_non_aggregated': ('RV', '0'),
+                    'second_contract': ('RV', str(CONTRACT_AGGREGATION))}
 # statistic -> (title in the panel, decimals, scale, X^(S,O) shown as the change relative to X^S)
 PAPER_STATISTICS = {'mean_pnl': (r'Daily mean P\&L (\%)', 3, 100., True),
                     'sharpe': ('Sharpe ratio', 2, 1., True),
@@ -712,6 +833,11 @@ def write_paper_pnl_tables(pnl: dict, pnl_long: pd.DataFrame, folder: str, fee_v
                        (f'{statistic}_second_moment_non_aggregated{fee_suffix}.tex',
                         PAPER_TABLE_HEADER + '\n' + paper_pnl_panel(stats, statistic, *non_aggregated, fees, title)
                         + '\n')]
+            contract = PAPER_STRATEGIES['second_contract']
+            if (stats.index.get_level_values('aggregated') == contract[1]).any():      # --signal contract
+                outputs.append((f'{statistic}_second_moment_contract{fee_suffix}.tex',
+                                PAPER_TABLE_HEADER + '\n' + paper_pnl_panel(stats, statistic, *contract, fees, title)
+                                + '\n'))
             for name, text in outputs:
                 with open(f'{folder}/{name}', 'w') as file:
                     file.write(text)
@@ -797,6 +923,155 @@ def regime_annualisation(n_days: pd.DataFrame, periods_per_year: int = 360) -> p
     return (periods_per_year * share) ** .5
 
 
+def add_combined_costs(frame: pd.DataFrame) -> pd.DataFrame:
+    """Adds the P&L net of both transaction fees and spread-crossing costs (transaction_fees = spread = 1, Q_49).
+    Both costs are subtracted linearly from the same gross P&L, so net of both = net of fees + net of spread - gross."""
+    levels = ['transaction_fees', 'spread']
+    names = list(frame.index.names)
+    keep = ~((frame.index.get_level_values('transaction_fees') == 1) & (frame.index.get_level_values('spread') == 1))
+    frame = frame[keep]
+    try:
+        gross, fees, spread = (frame.xs(key, level=levels) for key in [(0, 0), (1, 0), (0, 1)])
+    except KeyError:
+        return frame
+    both = pd.concat({(1, 1): fees + spread - gross}, names=levels).reorder_levels(names)
+    return pd.concat([frame, both]).sort_index()
+
+
+def block_bootstrap_index(n: int, block: int, draws: int, rng) -> np.ndarray:
+    """Row indices of `draws` moving-block bootstrap samples of length n."""
+    n_blocks = int(np.ceil(n / block))
+    starts = rng.integers(0, max(n - block, 0) + 1, size=(draws, n_blocks))
+    return (starts[:, :, None] + np.arange(block)[None, None, :]).reshape(draws, -1)[:, :n]
+
+
+def newey_west_t(x: np.ndarray, lags: int) -> float:
+    """t-statistic of the mean of x with a Newey-West (Bartlett) variance."""
+    n = len(x)
+    if n < 10:
+        return np.nan
+    u = x - x.mean()
+    variance = u @ u / n
+    for k in range(1, min(lags, n - 1) + 1):
+        variance += 2 * (1 - k / (lags + 1)) * (u[k:] @ u[:-k]) / n
+    return x.mean() / np.sqrt(variance / n) if variance > 0 else np.nan
+
+
+SHARPE_BOOTSTRAP_DRAWS = 999
+
+
+def write_sharpe_inference(pnl: dict, folder: str, fee_variants: list, periods_per_year: int = 360) -> None:
+    """Q_56, Q_58: for every strategy, pair and horizon, the annualized Sharpe ratios of X^S and X^(S,O), the
+    Newey-West t-statistic of the mean daily P&L (lags: the holding period, which covers the overlap of the
+    tranches), and the 95% moving-block bootstrap interval and two-sided p-value of the difference
+    SR(X^(S,O)) - SR(X^S), both computed on the days where both trade, with the same blocks (paired; blocks of the
+    holding period, at least 5 days)."""
+    rng = np.random.default_rng(123)
+    records = []
+    for target, frame in pnl.items():
+        wide = frame.droplevel(0, axis=1)
+        for (aggregated, _, tf, sp), g in wide.groupby(level=['aggregated', 'target', 'transaction_fees', 'spread']):
+            g = g.droplevel(['aggregated', 'target', 'transaction_fees', 'spread'])
+            for pair in g.columns.get_level_values('underlying_name').unique():
+                for D in g[pair].columns.get_level_values('D').unique():
+                    if (D, 0) not in g[pair].columns or (D, 1) not in g[pair].columns:
+                        continue
+                    both = g[pair][[(D, 0), (D, 1)]].dropna()
+                    if len(both) < 30:
+                        continue
+                    x0, x1 = both[(D, 0)].to_numpy(), both[(D, 1)].to_numpy()
+                    sr = lambda x: np.mean(x, axis=-1) / np.std(x, axis=-1, ddof=1) * np.sqrt(periods_per_year)
+                    block = max(5, HOLDING_DAYS.get(str(D).upper(), 1))
+                    index = block_bootstrap_index(len(both), block, SHARPE_BOOTSTRAP_DRAWS, rng)
+                    with np.errstate(invalid='ignore', divide='ignore'):
+                        difference = sr(x1[index]) - sr(x0[index])
+                    difference = difference[np.isfinite(difference)]
+                    records.append(dict(
+                        target=target, aggregated=_aggregated_key(target, aggregated), transaction_fees=int(tf),
+                        spread=int(sp), underlying_name=pair, D=str(D).upper(), n_days=len(both), SR_S=sr(x0),
+                        SR_SO=sr(x1), t_S=newey_west_t(x0, block), t_SO=newey_west_t(x1, block),
+                        SR_difference=sr(x1) - sr(x0),
+                        ci_low=np.quantile(difference, .025) if len(difference) else np.nan,
+                        ci_high=np.quantile(difference, .975) if len(difference) else np.nan,
+                        p_value=min(1., 2 * min(np.mean(difference <= 0), np.mean(difference >= 0)))
+                        if len(difference) else np.nan))
+    table = pd.DataFrame(records)
+    table.to_csv(f'{folder}/sharpe_inference.csv', index=False)
+    if table.empty:
+        return
+    for tf_flag, spread_flag, fee_suffix in fee_variants:
+        lines = [r'\begin{tabular}{lll' + 'r' * 7 + '}', r'\toprule',
+                 r'Strategy & Pair & Horizon & $SR(X^S)$ & $t$ & $SR(X^{(S,O)})$ & $t$ & $\Delta SR$ & '
+                 r'95\% CI & $p$ \\', r'\midrule']
+        names = {'first': 'First moment', 'second': 'Second moment', 'second_non_aggregated': 'Second moment, pair SVIX',
+                 'second_contract': 'Second moment, contract IV'}
+        if PAPER_STRATEGIES['second'][1] == '0':                       # --primary_svix pair
+            names.update(second='Second moment, pair SVIX', second_non_aggregated='Second moment, aggregated SVIX')
+        for name, (target, aggregated) in PAPER_STRATEGIES.items():
+            t = table[(table['target'] == target) & (table['aggregated'] == aggregated) &
+                      (table['transaction_fees'] == tf_flag) & (table['spread'] == spread_flag)]
+            for pair in PAPER_PAIRS:
+                for i, D in enumerate(PAPER_HORIZONS):
+                    r = t[(t['underlying_name'] == pair) & (t['D'] == D)]
+                    if r.empty or not np.isfinite(r.iloc[0][['SR_S', 'SR_SO']].astype(float)).all():
+                        continue
+                    r = r.iloc[0]
+                    lines.append(f"{names.get(name, name)} & {pair_label(pair)} & \\textit{{{D.lower()}}} & "
+                                 f"{r['SR_S']:.2f} & {r['t_S']:.2f} & {r['SR_SO']:.2f} & {r['t_SO']:.2f} & "
+                                 f"{r['SR_difference']:+.2f} & [{r['ci_low']:.2f}, {r['ci_high']:.2f}] & "
+                                 f"{r['p_value']:.3f}" + r' \\')
+            if lines[-1] != r'\midrule':
+                lines.append(r'\midrule')
+        lines[-1] = r'\bottomrule'
+        with open(f'{folder}/sharpe_inference{fee_suffix}.tex', 'w') as file:
+            file.write('\n'.join(lines + [r'\end{tabular}']) + '\n')
+    print(f'Sharpe-ratio inference written to {folder}/sharpe_inference*.tex', flush=True)
+
+
+def write_diagnostics(pnl: dict, diagnostics: list, folder: str) -> None:
+    """Q_59: per strategy, pair, horizon and feature set: mean daily turnover (sum of |weight changes| for the
+    first-moment strategy; traded straddle weight, entry plus exit, for the second-moment strategy), share of long
+    and short positions, for straddles the mean premium (USD), |log-moneyness|, days to expiry and relative spread
+    at entry, and from the gross daily P&L the mean holding-period return, the maximum drawdown of the cumulative
+    P&L and the break-even cost (mean gross daily P&L / mean daily turnover: the proportional cost per unit traded
+    that would bring the mean P&L to zero)."""
+    gross_rows = []
+    for target, frame in pnl.items():
+        try:
+            gross = frame.xs((0, 0), level=['transaction_fees', 'spread']).droplevel(0, axis=1)
+        except KeyError:
+            continue
+        for (aggregated, _), g in gross.groupby(level=['aggregated', 'target']):
+            g = g.droplevel(['aggregated', 'target'])
+            for column in g.columns:
+                x = g[column].dropna()
+                if x.empty:
+                    continue
+                pair, D, market = column
+                cumulative = x.cumsum()
+                gross_rows.append(dict(target=target, aggregated=_aggregated_key(target, aggregated),
+                                       underlying_name=pair, D=str(D).upper(), market=int(market), days=len(x),
+                                       mean_daily_pnl=x.mean(),
+                                       holding_period_return=x.mean() * HOLDING_DAYS.get(str(D).upper(), 1),
+                                       max_drawdown=(cumulative - cumulative.cummax()).min()))
+    table = pd.DataFrame(gross_rows)
+    if diagnostics:
+        diag = pd.DataFrame(diagnostics)
+        diag['aggregated'] = [_aggregated_key(t, a) for t, a in zip(diag['target'], diag['aggregated'])]
+        diag['D'] = diag['D'].astype(str).str.upper()
+        diag['market'] = diag['market'].astype(int)
+        diag['day'] = pd.to_datetime(diag['timestamp']).dt.normalize()
+        keys = ['target', 'aggregated', 'underlying_name', 'D', 'market']
+        daily = diag.groupby(keys + ['day']).agg('mean', numeric_only=True).reset_index()
+        summary = daily.groupby(keys).mean(numeric_only=True).reset_index()
+        summary['trading_days'] = daily.groupby(keys)['day'].nunique().to_numpy()
+        table = table.merge(summary, on=keys, how='left') if not table.empty else summary
+        if 'turnover' in table:
+            table['break_even_cost'] = table['mean_daily_pnl'] / table['turnover']
+    table.to_csv(f'{folder}/trading_diagnostics.csv', index=False)
+    print(f'Trading diagnostics written to {folder}/trading_diagnostics.csv', flush=True)
+
+
 def _trim_leading_nan(series: pd.Series) -> pd.Series:
     """Drop rows before the series' first non-NaN value, so a trace's x-axis
     starts at that series' own first valid date instead of the shared index start."""
@@ -816,6 +1091,7 @@ def backtest_target_pair(target_name: str, pair: str, args, data_per_target: dic
     target, underlying_name = target_name, pair
     forecast_underlying_name = pd.IndexSlice
     daily_pnl = list()
+    diagnostics, n_diagnostics = list(), 0               # trading diagnostics (Q_59)
     underlying_name_mean_bar = mean_bar.loc[:, mean_bar.columns.get_level_values(0) == underlying_name]
     if target == 'RV':
         files = glob.glob(f'{args.target_path}/crypto_option_spot/option_helper_files/*/{underlying_name}/*')
@@ -894,11 +1170,20 @@ def backtest_target_pair(target_name: str, pair: str, args, data_per_target: dic
                                 filter_signal=yesterday_filter, svix=yesterday_svix_underlying_name,
                                 target=target, tradable_assets=tradable_assets)
             try:
-                study.optimize(objective, n_trials=N_TRIALS // 20, callbacks=[callback], show_progress_bar=progress_bar,
-                               n_jobs=N_JOBS, gc_after_trial=True)
-                lower_bound_moneyness, upper_bound_moneyness, threshold_filter = \
-                    study.user_attrs['lower_bound_atm'], \
-                    study.user_attrs['upper_bound_atm'], study.user_attrs['threshold_filter']
+                # parameters calibrated on the previous day's data: the objective marks positions opened and closed
+                # within that day, so it only uses P&L realized at calibration time (Q_44); one parameter set is
+                # shared by X^S and X^(S,O) (Q_45). --calibration fixed: no calibration (robustness).
+                if args.calibration == 'fixed':
+                    lower_bound_moneyness, upper_bound_moneyness, threshold_filter = \
+                        np.log(LOW_ATM_MONEYNESS), np.log(HIGH_ATM_MONEYNESS), args.fixed_threshold
+                else:
+                    study.optimize(objective, n_trials=N_TRIALS // 20, callbacks=[callback],
+                                   show_progress_bar=progress_bar, n_jobs=N_JOBS, gc_after_trial=True)
+                    lower_bound_moneyness, upper_bound_moneyness, threshold_filter = \
+                        study.user_attrs['lower_bound_atm'], \
+                        study.user_attrs['upper_bound_atm'], study.user_attrs['threshold_filter']
+                if args.atm_band == 'near':                     # genuinely near-ATM straddles only (Q_64)
+                    lower_bound_moneyness, upper_bound_moneyness = -NEAR_ATM_LOG_MONEYNESS, NEAR_ATM_LOG_MONEYNESS
                 file = pl.scan_csv(f'{args.target_path}/crypto_option_spot/option_helper_files/'
                                    f'{underlying_name_dates[idx_file].split("-")[0]}/{underlying_name}/'
                                    f'{underlying_name_dates[idx_file]}',
@@ -955,10 +1240,16 @@ def backtest_target_pair(target_name: str, pair: str, args, data_per_target: dic
                 today_vrp_underlying_name = today_vrp_underlying_name.groupby('aggregated', group_keys=False)
                 today_signals_underlying_name = today_vrp_underlying_name.apply(lagged_signal)
                 if HOLD_OVER_HORIZON:
+                    contract = dict(forecast_vol=vrp_forecast(today_forecast_flat), filter=today_filter) \
+                        if args.signal == 'contract' else None
                     straddle_data = horizon_hold_pnl(
                         straddles=today_straddles, signals=today_signals_underlying_name,
                         tranches=open_tranches, lower_bound=lower_bound_moneyness,
-                        upper_bound=upper_bound_moneyness, target=target)
+                        upper_bound=upper_bound_moneyness, target=target, contract=contract,
+                        delta_hedge=bool(args.delta_hedge), capital=args.capital, diagnostics=diagnostics)
+                    for record in diagnostics[n_diagnostics:]:
+                        record.update(target=target, underlying_name=underlying_name)
+                    n_diagnostics = len(diagnostics)
                 else:
                     today_number_of_unique_straddles = straddle_data.select(pl.col('symbol').n_unique()).collect().item()
                     if today_number_of_unique_straddles == 0:
@@ -992,8 +1283,10 @@ def backtest_target_pair(target_name: str, pair: str, args, data_per_target: dic
                     straddle_data = straddle_data.sort(['symbol', 'aggregated', 'market', 'timestamp'])
                     straddle_data = \
                         straddle_data.group_by(['symbol', 'aggregated', 'market', 'timestamp'], maintain_order=True)
-                    straddle_data = straddle_data.agg([pl.col('mid_price').sum(), pl.col('spread').sum(),
-                                                       pl.col('transaction_fees').sum()] +
+                    straddle_data = straddle_data.agg([pl.col('mid_usd').sum().alias('mid_price'),
+                                                       pl.col('spread_usd').sum().alias('spread'),
+                                                       (pl.col('fee_usd').sum() / pl.col('mid_usd').sum())
+                                                       .alias('transaction_fees')] +
                                                       [pl.col(d).last() for d in
                                                        today_filter.columns.get_level_values('D').unique().tolist()] +
                                                       [pl.col(f'eligible_{d}').last() for d in
@@ -1095,9 +1388,12 @@ def backtest_target_pair(target_name: str, pair: str, args, data_per_target: dic
             objective = partial(objective_daily, spot_data=yesterday_spot, data=yesterday_data, target=target,
                                 tradable_assets=tradable_assets)
             try:
-                study.optimize(objective, n_trials=N_TRIALS // 20, callbacks=[callback], show_progress_bar=progress_bar,
-                               n_jobs=N_JOBS, gc_after_trial=True)
-                threshold_filter = study.user_attrs['threshold_filter']
+                if args.calibration == 'fixed':
+                    threshold_filter = args.fixed_threshold
+                else:
+                    study.optimize(objective, n_trials=N_TRIALS // 20, callbacks=[callback],
+                                   show_progress_bar=progress_bar, n_jobs=N_JOBS, gc_after_trial=True)
+                    threshold_filter = study.user_attrs['threshold_filter']
             except (ValueError, KeyError, pl.exceptions.ComputeError, pl.exceptions.InvalidOperationError) as exc:
                 print(f"WARNING: returns {underlying_name} day {idx_file} "
                       f"({underlying_name_dates[idx_file]}) optuna optimization produced no usable "
@@ -1130,6 +1426,11 @@ def backtest_target_pair(target_name: str, pair: str, args, data_per_target: dic
                 active_count = signals.ne(0).sum(axis=1)
                 signals = signals.div(active_count.replace(0, np.nan), axis=0).fillna(0)
             today_delta_weights = weight_changes(signals)
+            for (D, market), traded in today_delta_weights.abs().sum().items():
+                diagnostics.append(dict(target=target, underlying_name=underlying_name, timestamp=today_date, D=D,
+                                        aggregated='', market=market, turnover=float(traded),
+                                        long_share=float((signals[(D, market)] > 0).mean()),
+                                        short_share=float((signals[(D, market)] < 0).mean())))
             signals = signals.stack('market').reset_index().assign(aggregated='')
             today_delta_weights = today_delta_weights.stack('market').reset_index().assign(aggregated='')
             signals = pl.from_pandas(signals).with_columns(
@@ -1190,7 +1491,7 @@ def backtest_target_pair(target_name: str, pair: str, args, data_per_target: dic
             del returns, returns_tc, returns_basc, today_spot, study
             if idx_file % 20 == 0:
                 gc.collect()
-    return target_name, pair, daily_pnl
+    return target_name, pair, daily_pnl, diagnostics
 
 
 if __name__ == '__main__':
@@ -1207,8 +1508,42 @@ if __name__ == '__main__':
     parser.add_argument('--load_pnl', action='store_true',
                         help='Skip the backtest and rebuild the figures and tables from the daily P&L saved by the '
                              'previous run (crypto_option_spot/daily_pnl.pkl).')
+    parser.add_argument('--selection', type=str, default='whole', choices=['whole', 'holdout'],
+                        help='whole: models selected on the whole forecast sample (the paper); holdout: on the first '
+                             f'{SELECTION_MONTHS} months of forecasts, the backtest starting after them (Q_26).')
+    parser.add_argument('--calibration', type=str, default='daily', choices=['daily', 'fixed'],
+                        help='daily: parameters calibrated every day on the previous day (the paper); fixed: '
+                             '--fixed_threshold and the default moneyness band for both feature sets (Q_44, Q_45).')
+    parser.add_argument('--fixed_threshold', type=float, default=.5,
+                        help='Filter threshold of --calibration fixed (the middle of the calibration range).')
+    parser.add_argument('--atm_band', type=str, default='calibrated', choices=['calibrated', 'near'],
+                        help=f'near: straddles with |k| <= {NEAR_ATM_LOG_MONEYNESS} only (Q_64).')
+    parser.add_argument('--delta_hedge', type=int, default=0, help='1: delta-hedge the straddles every bar (Q_50, Q_64).')
+    parser.add_argument('--capital', type=str, default='premium', choices=['premium', 'margin'],
+                        help='Return denominator of short straddles: premium (the paper) or premium plus initial '
+                             'margin (Q_54).')
+    parser.add_argument('--signal', type=str, default='svix', choices=['svix', 'contract'],
+                        help='contract: also trade the contract-specific signal, each straddle\'s own implied '
+                             'volatility against the forecast volatility (Q_51, Q_52).')
+    parser.add_argument('--primary_svix', type=str, default='aggregated', choices=['aggregated', 'pair'],
+                        help='pair: report pair-specific SVIX in the main tables and aggregated SVIX as robustness '
+                             '(Q_63).')
+    parser.add_argument('--regime_method', type=str, default='full', choices=['full', 'trailing'],
+                        help='full: regime of the D-day window containing the day, whole-sample terciles (the '
+                             'paper, ex post); trailing: market RV of the D days before the day, expanding terciles '
+                             '(Q_28).')
     args = parser.parse_args()
     print(args)
+    # a robustness run writes its tables, figures and daily P&L to its own folders
+    defaults = dict(selection='whole', calibration='daily', atm_band='calibrated', delta_hedge=0, capital='premium',
+                    signal='svix', primary_svix='aggregated', regime_method='full')
+    run_tag = '_'.join(f'{k}-{getattr(args, k)}' for k, v in defaults.items() if getattr(args, k) != v)
+    out_folder = f'{args.target_path}/crypto_option_spot' + (f'/pnl_runs/{run_tag}' if run_tag else '')
+    figure_folder = './figures' + (f'/{run_tag}' if run_tag else '')
+    os.makedirs(out_folder, exist_ok=True)
+    os.makedirs(figure_folder, exist_ok=True)
+    if args.primary_svix == 'pair':
+        PAPER_STRATEGIES['second'], PAPER_STRATEGIES['second_non_aggregated'] = ('RV', '0'), ('RV', '1')
     ####################################################################################################################
     ## Order
     ####################################################################################################################
@@ -1226,6 +1561,10 @@ if __name__ == '__main__':
                 .sort(['underlying_name', 'market']).collect())
     if args.start_date is None:
         args.start_date = str(coverage['first'].min().date())
+    selection_end = None
+    if args.selection == 'holdout':
+        selection_end = pd.Timestamp(coverage['first'].min()).tz_convert('UTC') + pd.DateOffset(months=SELECTION_MONTHS)
+        args.start_date = str(max(pd.Timestamp(args.start_date), selection_end.tz_localize(None).normalize()).date())
     if args.end_date is None:
         args.end_date = str((pd.Timestamp(coverage['last'].max()) + pd.Timedelta(days=1)).date())
     # first day with a forecast of every (target, pair, D, market): no P&L is counted before it
@@ -1244,11 +1583,10 @@ if __name__ == '__main__':
     load_start_ts = start_ts - pd.Timedelta(days=WARMUP_DAYS)
     # days whose forecasts, realised values and Crypto SVIX are loaded (warm-up included)
     load_range = pd.date_range(start=load_start_ts, end=end_ts, freq='D', inclusive='left', tz='UTC')
-    best_models = select_best_models(forecasts_parquet,
-                                     selection_end=None if SELECT_MODELS_ON_WHOLE_SAMPLE else start_ts)
+    best_models = select_best_models(forecasts_parquet, selection_end=selection_end)
     best_models = best_models.filter(pl.col('underlying_name').is_in(list(pairs_order.categories)))
-    selection_period = 'the whole forecast sample, backtest period included' if SELECT_MODELS_ON_WHOLE_SAMPLE \
-        else f'forecasts realised before {args.start_date}'
+    selection_period = 'the whole forecast sample, backtest period included' if selection_end is None \
+        else f'forecasts realised before {selection_end.date()}, the backtest starting on {args.start_date}'
     print(f'Models used in the backtest (chosen on {selection_period}):', flush=True)
     for row in best_models.iter_rows(named=True):
         print(f"  {row['target']:>7} {row['underlying_name']} {row['D']}: {row['regression']} {row['freq']} "
@@ -1316,7 +1654,7 @@ if __name__ == '__main__':
     mean_bar = mean_bar.reindex(data_per_target['RV'].index).ffill()
     mean_bar = mean_bar.loc[mean_bar.index.normalize().isin(load_range), :]
     target_underlying_names = list(itertools.product(['RV', 'returns'], list(pairs_order.categories)))
-    daily_pnl_path = f'{args.target_path}/crypto_option_spot/daily_pnl.pkl'
+    daily_pnl_path = f'{out_folder}/daily_pnl.pkl'
     if args.load_pnl:
         if not os.path.exists(daily_pnl_path):
             raise FileNotFoundError(f'--load_pnl was given but {daily_pnl_path} does not exist; run without it first.')
@@ -1344,8 +1682,10 @@ if __name__ == '__main__':
                                    False) for t, p in jobs]
             results = [future.result() for future in tqdm(as_completed(futures), total=len(futures),
                                                           desc='(target, pair) backtests')]
-    for job_target, job_pair, job_pnl in results:
+    all_diagnostics = list()
+    for job_target, job_pair, job_pnl, job_diagnostics in results:
         pnl[job_target][job_pair].extend(job_pnl)
+        all_diagnostics.extend(job_diagnostics)
     daily_grouper_level = [pd.Grouper(level='aggregated'), pd.Grouper(level='target'),
                            pd.Grouper(level='transaction_fees'), pd.Grouper(level='spread'),
                            pd.Grouper(level='timestamp', freq='D')]
@@ -1387,7 +1727,7 @@ if __name__ == '__main__':
     # the pairs do not share the same days: joining them leaves the days in arrival order. Everything below
     # (cumulative P&L, figures) needs them in chronological order.
     for target in ['RV', 'returns']:
-        pnl[target] = pnl[target].sort_index()
+        pnl[target] = add_combined_costs(pnl[target].sort_index())
     grouper_level = [pd.Grouper(level='aggregated'), pd.Grouper(level='target'), pd.Grouper(level='transaction_fees'),
                      pd.Grouper(level='spread')]
     ####################################################################################################################
@@ -1451,7 +1791,7 @@ if __name__ == '__main__':
                          title='', nticks=6, tickfont=dict(size=10 * LABEL_AXIS_FONT_SIZE))
         fig.update_yaxes(showline=True, linewidth=2, linecolor='black', mirror=False, showgrid=False,
                          tickfont=dict(size=10 * LABEL_AXIS_FONT_SIZE))
-        fig.write_image(f'./figures/{file_name}', format='pdf')
+        fig.write_image(f'{figure_folder}/{file_name}', format='pdf')
     proba_sharpe_rv = probabilistic_sharpe_ratio(pnl=pnl['RV'])
     proba_sharpe_returns = probabilistic_sharpe_ratio(pnl=pnl['returns'])
     proba_sharpe = pd.concat([proba_sharpe_returns, proba_sharpe_rv])
@@ -1463,7 +1803,8 @@ if __name__ == '__main__':
     no_fees = pd.IndexSlice
     sharpe = sharpe_mean.div(sharpe_std).mul(360 ** .5).round(2)
     sharpe = sharpe.rename(columns=str.lower, level='D')
-    fee_variants = [(0, 0, ''), (1, 0, '_tf'), (0, 1, '_basc')]
+    # no cost, transaction fees, spread-crossing costs, both (Q_49)
+    fee_variants = [(0, 0, ''), (1, 0, '_tf'), (0, 1, '_basc'), (1, 1, '_tf_basc')]
     proba_sharpe = proba_sharpe.round(2)
     d_label_map = {d: rf'\textit{{{d}}}' for d in d_order.categories}
     market_label_map = {0: '$X^S$', 1: '$X^{(S,O)}$'}
@@ -1471,8 +1812,10 @@ if __name__ == '__main__':
     sharpe = sharpe.rename(columns=d_label_map, level='D')
     proba_sharpe = proba_sharpe.rename(columns=market_label_map, level='market')
     proba_sharpe = proba_sharpe.rename(columns=d_label_map, level='D')
-    sharpe.index = sharpe.index.set_levels(['0.0', '1.0', ''], level='aggregated')
-    proba_sharpe.index = proba_sharpe.index.set_levels(['', '0.0', '1.0'], level='aggregated')
+    aggregated_label = lambda value: '' if value == '' else str(float(value))
+    sharpe.index = sharpe.index.set_levels([aggregated_label(v) for v in sharpe.index.levels[0]], level='aggregated')
+    proba_sharpe.index = proba_sharpe.index.set_levels([aggregated_label(v) for v in proba_sharpe.index.levels[0]],
+                                                       level='aggregated')
     sharpe_columns_order = \
         pd.MultiIndex.from_product([[pair for pair in pairs_order.categories.tolist()
                                      if pair in sharpe.columns.get_level_values('underlying_name')],
@@ -1516,11 +1859,11 @@ if __name__ == '__main__':
             sharpe_xs.to_numpy(), xs_wins.to_numpy())
         tmp_sharpe.loc[:, pd.IndexSlice[:, '$X^{(S,O)}$']] = np.vectorize(_bold_if, otypes=[object])(
             sharpe_x_so.to_numpy(), ~xs_wins.to_numpy())
-        with open(f'{args.target_path}/crypto_option_spot/'
+        with open(f'{out_folder}/'
                   f'sharpe{dict([(False, "_non_aggregated"), (True, "_aggregated")])[aggregated]}{fee_suffix}.tex',
                   'w') as sharpe_file:
             sharpe_file.write(sharpe_table_latex(tmp_sharpe.droplevel('aggregated', axis=0)))
-        with open(f'{args.target_path}/crypto_option_spot/'
+        with open(f'{out_folder}/'
                   f'proba_sharpe{dict([(False, "_non_aggregated"), (True, "_aggregated")])[aggregated]}{fee_suffix}.tex',
                   'w') as proba_sharpe_file:
             proba_sharpe_file.write(sharpe_table_latex(tmp_proba_sharpe.droplevel('aggregated', axis=0)))
@@ -1531,22 +1874,38 @@ if __name__ == '__main__':
                     'mid_price[0]': 'mid_price'}).with_columns([pl.col('timestamp').cast(pl.Datetime(time_unit='ms'))])
     rv = rv.filter(pl.col('timestamp').is_between(pl.lit(start), pl.lit(end), closed='left'))
     rv = rv.filter(pl.col('underlying_name').is_in(list(pairs_order.categories)))   # market RV of the paper pairs only
-    rv = rv.sort(['underlying_name', 'timestamp']).group_by_dynamic(index_column='timestamp',
-                                                                    every='5m',
+    # 5-minute returns of the last mid price of every 5-minute bar, across bar boundaries (as generate_features.py)
+    rv = rv.sort(['underlying_name', 'timestamp']).group_by_dynamic(index_column='timestamp', every='5m',
                                                                     group_by='underlying_name')
-    rv = rv.agg((pl.col('mid_price').log().diff().pow(2).sum()).alias('RV'))
+    rv = rv.agg(pl.col('mid_price').last()).sort(['underlying_name', 'timestamp'])
+    rv = rv.with_columns(pl.col('mid_price').log().diff().pow(2).over('underlying_name').alias('RV'))
     rv = rv.sort('timestamp')
     rv = rv.group_by('timestamp', maintain_order=True).agg(pl.col('RV').mean().alias('RV'))
-    rv = pl.concat([rv.group_by_dynamic(index_column='timestamp', every=f'{DAYS_CONVERTER[D]}d').agg(pl.col('RV').sum())
-                   .with_columns(pl.lit(D).alias('D')) for D in ['1D', '1W', '1M']])
-    full_ts = (
-        pl.DataFrame({'timestamp': pl.datetime_range(start=start, end=end, interval='1d', eager=True, closed='left',
-                                                     time_unit='ms')}))
-    rv = \
-        full_ts.lazy().join(rv.select('D').unique(), how='cross').join(rv, on=['timestamp', 'D'],
-                                                                       how='left').sort(['D', 'timestamp'])
-    rv = rv.with_columns(pl.col('RV').cast(pl.Float64).fill_null(strategy='forward').over('D'))
-    rv = rv.with_columns([pl.col('RV').quantile(q).over('D').alias(f'q{int(q * 100)}') for q in [0.33, 0.66]])
+    if args.regime_method == 'trailing':
+        # Q_28: the market RV of the D days before the day, cut at the terciles of its own past values (at least 30
+        # days): known when the day's positions are opened
+        daily_rv = rv.group_by_dynamic(index_column='timestamp', every='1d').agg(pl.col('RV').sum()).collect() \
+            .to_pandas().set_index('timestamp')['RV']
+        frames = []
+        for D in ['1D', '1W', '1M']:
+            trailing = daily_rv.rolling(DAYS_CONVERTER[D], min_periods=DAYS_CONVERTER[D]).sum().shift()
+            history = trailing.shift().expanding(min_periods=30)
+            frames.append(pd.DataFrame({'timestamp': trailing.index, 'D': D, 'RV': trailing.values,
+                                        'q33': history.quantile(1 / 3).values, 'q66': history.quantile(2 / 3).values}))
+        rv = pl.from_pandas(pd.concat(frames, ignore_index=True)).with_columns(
+            pl.col('timestamp').cast(pl.Datetime(time_unit='ms'))).drop_nulls(['RV', 'q33']).lazy()
+    else:
+        rv = pl.concat([rv.group_by_dynamic(index_column='timestamp', every=f'{DAYS_CONVERTER[D]}d')
+                       .agg(pl.col('RV').sum()).with_columns(pl.lit(D).alias('D')) for D in ['1D', '1W', '1M']])
+        full_ts = (
+            pl.DataFrame({'timestamp': pl.datetime_range(start=start, end=end, interval='1d', eager=True,
+                                                         closed='left', time_unit='ms')}))
+        rv = \
+            full_ts.lazy().join(rv.select('D').unique(), how='cross').join(rv, on=['timestamp', 'D'],
+                                                                           how='left').sort(['D', 'timestamp'])
+        rv = rv.with_columns(pl.col('RV').cast(pl.Float64).fill_null(strategy='forward').over('D'))
+        rv = rv.with_columns([pl.col('RV').quantile(q).over('D').alias(name)
+                              for q, name in [(1 / 3, 'q33'), (2 / 3, 'q66')]])
     rv = rv.with_columns((pl.when(pl.col('RV') <= pl.col('q33'))
                          .then(pl.lit(rf'\textit{{{VOL_REGIMES[0].lower()}}}'))
                          .when(pl.col('RV') <= pl.col('q66'))
@@ -1565,8 +1924,10 @@ if __name__ == '__main__':
     pnl_rv_proba_sharpe = probabilistic_sharpe_ratio(pnl_rv, vol_regime=True)
     pnl_proba_sharpe_vol_regime = pd.concat([pnl_returns_proba_sharpe, pnl_rv_proba_sharpe])
     # the mean P&L, Sharpe and probabilistic Sharpe ratio tables of the paper (unconditional and by regime)
-    write_paper_pnl_tables(pnl, pd.concat([pnl_returns, pnl_rv], ignore_index=True),
-                           f'{args.target_path}/crypto_option_spot', fee_variants)
+    write_paper_pnl_tables(pnl, pd.concat([pnl_returns, pnl_rv], ignore_index=True), out_folder, fee_variants)
+    # Q_56, Q_58: Sharpe-ratio uncertainty and paired differences; Q_59: trading diagnostics
+    write_sharpe_inference(pnl, out_folder, fee_variants)
+    write_diagnostics(pnl, all_diagnostics if not args.load_pnl else [], out_folder)
     pnl_proba_sharpe_vol_regime = \
         pnl_proba_sharpe_vol_regime.rename(index=lambda x: rf'\textit{{{x.lower()}}}', level='D')
     pnl_proba_sharpe_vol_regime = pnl_proba_sharpe_vol_regime.rename(columns=market_label_map, level='market')
@@ -1642,11 +2003,11 @@ if __name__ == '__main__':
             sharpe_per_volatility_regime_xs.to_numpy(), xs_wins.to_numpy())
         tmp_sharpe.loc[:, pd.IndexSlice[:, '$X^{(S,O)}$']] = np.vectorize(_bold_if, otypes=[object])(
             sharpe_per_volatility_regime_x_so.to_numpy(), ~xs_wins.to_numpy())
-        with open(f'{args.target_path}/crypto_option_spot/'
+        with open(f'{out_folder}/'
                   f'sharpe_per_volatility{dict([(False, "_non_aggregated"), (True, "_aggregated")])[aggregated]}{fee_suffix}.tex',
                   'w') as sharpe_file:
             sharpe_file.write(sharpe_table_latex(tmp_sharpe.droplevel('aggregated', axis=0)))
-        with open(f'{args.target_path}/crypto_option_spot/'
+        with open(f'{out_folder}/'
                   f'proba_sharpe_per_volatility'
                   f'{dict([(False, "_non_aggregated"),(True, "_aggregated")])[aggregated]}{fee_suffix}.tex',
                   'w') as proba_sharpe_file:
