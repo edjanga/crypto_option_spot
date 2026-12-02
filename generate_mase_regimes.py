@@ -40,6 +40,37 @@ def scored_rows(fc: pl.LazyFrame) -> pl.LazyFrame:
                             (pl.col('y') - pl.col('y_naive')).abs().alias('e_naive')]))
 
 
+def common_window(scan: pl.LazyFrame, mode: str) -> pl.DataFrame:
+    """Q_1, Q_5: first and last timestamps at which X^S and X^(S,O) forecasts with a realized target exist, per
+    (target, pair, D); the common window is the latest start and the earliest end over the horizons of a pair
+    (mode 'horizons') or over every pair and horizon of a target (mode 'pairs')."""
+    both = (scan.filter(pl.col('y').is_not_null() & pl.col('y_hat').is_not_null())
+            .group_by(['target', 'underlying_name', 'D', 'market'])
+            .agg(pl.col('timestamp').min().alias('first'), pl.col('timestamp').max().alias('last'))
+            .group_by(['target', 'underlying_name', 'D'])
+            .agg(pl.col('first').max(), pl.col('last').min(), pl.len().alias('markets'))
+            .filter(pl.col('markets') == 2).collect())
+    keys = ['target', 'underlying_name'] if mode == 'horizons' else ['target']
+    window = both.group_by(keys).agg(pl.col('first').max().alias('common_first'),
+                                     pl.col('last').min().alias('common_last')).sort(keys)
+    empty = window.filter(pl.col('common_first') > pl.col('common_last'))
+    if empty.height:
+        raise ValueError(f'no common evaluation period for {empty.to_dicts()}')
+    return window
+
+
+def restrict_to_window(frame: pl.LazyFrame, window: pl.DataFrame) -> pl.LazyFrame:
+    """Keeps the rows of frame inside the common window of their (target[, pair])."""
+    keys = [c for c in ['target', 'underlying_name'] if c in window.columns]
+    window = window.lazy()
+    if frame.collect_schema()['timestamp'] != window.collect_schema()['common_first']:
+        dtype = frame.collect_schema()['timestamp']
+        window = window.with_columns(pl.col('common_first').cast(dtype), pl.col('common_last').cast(dtype))
+    return (frame.join(window, on=keys, how='inner')
+            .filter(pl.col('timestamp').is_between(pl.col('common_first'), pl.col('common_last')))
+            .drop(['common_first', 'common_last']))
+
+
 def chunks(scan: pl.LazyFrame):
     """The forecasts one (target, regression, freq) at a time, to bound memory."""
     for target, regression, freq in sorted(scan.select(['target', 'regression', 'freq']).unique().collect().rows()):
@@ -329,6 +360,11 @@ if __name__ == '__main__':
     parser.add_argument('--selection_end', type=str, default=None,
                         help='Q_26: select the (regression, freq) on the forecasts realized before this date and score '
                              'every table on the forecasts from this date on. Default: the whole sample (the paper).')
+    parser.add_argument('--common_period', type=str, default=None, choices=['horizons', 'pairs'],
+                        help='Q_1: score every horizon of a pair on the same evaluation period (the overlap of the '
+                             'periods of its 1d, 1w and 1m forecasts); pairs (Q_5): one period common to every pair '
+                             'and horizon. The lag set is already the same for every horizon. Default: no restriction '
+                             '(the paper).')
     args = parser.parse_args()
     folder = f'{args.target_path}/crypto_option_spot' + (f'/runs/{args.run}' if args.run else '')
     suffix = '' if args.regime_method == 'full' and args.regime_measure == 'raw' else \
@@ -341,6 +377,13 @@ if __name__ == '__main__':
     # the naive forecast y(t - D) needs the forecasts before selection_end; the scores keep t >= selection_end only
     scored = (lambda frame: frame.filter(pl.col('timestamp') >= pl.lit(selection_end.to_pydatetime()))) \
         if selection_end is not None else (lambda frame: frame)
+    common = None
+    if args.common_period:
+        common = common_window(scan, args.common_period)
+        suffix += f'_common_{args.common_period}'
+        print(f'Common evaluation periods ({args.common_period}):')
+        print(common.to_pandas().to_string(index=False))
+        scored = (lambda base: (lambda frame: restrict_to_window(base(frame), common)))(scored)
     regimes = volatility_regimes(f'{args.target_path}/spot_features.parquet', args.regime_method, args.regime_measure)
 
     results, model_scores = [], []
@@ -382,6 +425,8 @@ if __name__ == '__main__':
     errors = model_errors(scan, best)
     if selection_end is not None and not errors.empty:
         errors = errors[pd.to_datetime(errors['timestamp'], utc=True) >= selection_end]
+    if common is not None and not errors.empty:
+        errors = restrict_to_window(pl.from_pandas(errors).lazy(), common).collect().to_pandas()
     if errors.empty:
         print('WARNING: no forecasts to score against the benchmarks.')
     else:

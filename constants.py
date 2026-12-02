@@ -65,5 +65,9 @@ EXTENDED_OPTION_PREFIXES = ('inv_', 'share_', 'expo_', 'rel_spread_', 'spcr', 'd
 EXTENDED_SPOT_PREFIXES = ('ret_', 'mkt_ret_', 'mkt_RV_', 'sspread_')
 # feature groups removed one at a time by generate_results.py --drop_group (Q_35)
 FEATURE_GROUPS = {'liquidity': ('spread_', 'rel_spread_'), 'activity': ('pcr', 'spcr', 'dflow', 'is_', 'share_'),
-                  'exposure': ('gex', 'vax', 'vex', 'vox', 'inv_', 'expo_'), 'iv': ('iv_',)}
+                  'exposure': ('gex', 'vax', 'vex', 'vox', 'inv_', 'expo_'), 'iv': ('iv_',),
+                  # Q_30 (with --feature_set extended): the exposures of short-dated (< SHORT_MATURITY_DAYS) or of
+                  # long-dated options alone
+                  'short_dated': tuple(f'expo_{x}_short' for x in ('gex', 'vax', 'vex', 'vox')),
+                  'long_dated': tuple(f'expo_{x}_long' for x in ('gex', 'vax', 'vex', 'vox'))}
 D_HORIZONS = {'1d': 1, '1w': 7, '1m': 30}

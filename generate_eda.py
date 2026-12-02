@@ -408,12 +408,16 @@ class EDA:
         quality = self.option_quality()
         quality.to_csv(f'{folder}/option_quality.csv', index=False)
         by_maturity = quality.groupby(['pair', 'maturity']).apply(lambda g: pd.Series({
-            'Observations': g['n'].sum(), 'Valid two-sided (\\%)': 100 * g['n_valid'].sum() / g['n'].sum(),
-            'Relative spread (\\%)': 100 * (g['mean_relative_spread'] * g['n_valid']).sum() / g['n_valid'].sum(),
-            'Quoted size': (g['mean_quoted_size'] * g['n_valid']).sum() / g['n_valid'].sum(),
+            'Observations': g['n'].sum(), 'Valid (\\%)': 100 * g['n_valid'].sum() / g['n'].sum(),
+            'Rel. spread (\\%)': 100 * (g['mean_relative_spread'] * g['n_valid']).sum() / g['n_valid'].sum(),
+            'Size': (g['mean_quoted_size'] * g['n_valid']).sum() / g['n_valid'].sum(),
             'Stale (\\%)': 100 * g['n_stale'].sum() / g['n'].sum(), 'Crossed (\\%)': 100 * g['n_crossed'].sum() / g['n'].sum(),
             'Zero bid (\\%)': 100 * g['n_zero_bid'].sum() / g['n'].sum()}), include_groups=False)
-        by_maturity = by_maturity.reset_index().assign(pair=lambda x: x['pair'].map(pair_label))
+        by_maturity = by_maturity.reset_index()                          # paper order: pairs, then maturities
+        by_maturity = by_maturity.assign(order=by_maturity['pair'].map(OPTION_PAIRS.index),
+                                         bucket=by_maturity['maturity'].map(['0DTE', '<7d', '7-30d', '>30d'].index))
+        by_maturity = by_maturity.sort_values(['order', 'bucket']).drop(columns=['order', 'bucket'])
+        by_maturity = by_maturity.assign(pair=lambda x: x['pair'].map(pair_label))
         by_maturity['Observations'] = by_maturity['Observations'].astype(int).map('{:,}'.format)
         write_file(f'{folder}/option_quality.tex', by_maturity.rename(columns={'pair': 'Pair', 'maturity': 'Maturity'})
                    .to_latex(index=False, float_format='%.2f').replace('<7d', '$<$7d').replace('>30d', '$>$30d'))
@@ -421,12 +425,14 @@ class EDA:
         spot.to_csv(f'{folder}/spot_cleaning.csv', index=False)
         write_file(f'{folder}/spot_cleaning.tex', spot.assign(pair=spot['pair'].map(pair_label)).rename(columns={
             'pair': 'Pair', 'days': 'Days', 'short_days': 'Days with $<$144 returns',
-            'share_missing_bars': 'Missing 5-min bars (share)', 'longest_gap_minutes': 'Longest gap (min)'})
-                   .to_latex(index=False, float_format='%.4f'))
+            'share_missing_bars': 'Missing 5-min bars (\\%)', 'longest_gap_minutes': 'Longest gap (min)'})
+                   .assign(**{'Missing 5-min bars (\\%)': lambda x: 100 * x['Missing 5-min bars (\\%)']})
+                   .to_latex(index=False, float_format='%.2f'))
         signature = self.signature()
         signature.to_csv(f'{folder}/rv_signature.csv', index=False)
         wide = signature.pivot(index='interval', columns='pair', values='mean_daily_rv')
         wide = wide.reindex([i for i in ['1m', '5m', '15m', '30m', '1h'] if i in wide.index])
+        wide = wide[[p for p in OPTION_PAIRS if p in wide.columns]]
         wide.columns.name, wide.index.name = None, 'Interval'
         write_file(f'{folder}/rv_signature.tex', wide.rename(columns=pair_label).to_latex(float_format='%.2f'))
         # signature plot, in plotly like the other figures of the paper

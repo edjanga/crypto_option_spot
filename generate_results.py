@@ -1,3 +1,7 @@
+import argparse
+import os
+import re
+os.environ.setdefault('KMP_DUPLICATE_LIB_OK', 'TRUE')
 import polars as pl
 import pytz
 import pandas as pd
@@ -8,20 +12,23 @@ from constants import *
 import lightgbm as lgb
 from sklearn.neural_network import MLPRegressor
 from sklearn.preprocessing import StandardScaler
+from sklearn.pipeline import make_pipeline
 from sklearn.linear_model import LinearRegression
 import copy
+import warnings
 from tqdm.auto import tqdm
 from tqdm_joblib import tqdm_joblib
 import random
 from constants import EARLY_STOPPING_PATIENCE
+from typing import Dict
 from generate_mase_best_models import select_best_models
 from model.lab import market_rv, volatility_regimes
-import os
-import argparse
-import re
-os.environ.setdefault('KMP_DUPLICATE_LIB_OK', 'TRUE')
 contemporanous_features = {'returns': ['m2', 'm3', 'm4', 'm5', 'm6'], 'RV': []}
 regression_dd = {'ml': ['LGBMRegressor'], 'dl': ['MLPRegressor']}
+# benchmarks (Q_23, Q_61), fitted on the same windows, timestamps and horizons as the models, market 0 only:
+# zero-return forecast; HAR-RV and log-HAR-RV (OLS of the horizon RV on the previous day's, week's and month's mean
+# 15-minute RV, direct per horizon; the log model is retransformed with Duan's smearing factor, so that it forecasts
+# a conditional mean); EWMA (RiskMetrics daily decay 0.94 on the 15-minute RV, scaled to the horizon)
 BENCHMARKS = {'returns': ['zero'], 'RV': ['har', 'loghar', 'ewma']}
 HAR_COLUMNS = ['RV_1D', 'RV_1W', 'RV_1M']
 EWMA_DAILY_DECAY = .94
@@ -31,6 +38,7 @@ D_LIST = ['1D', '1W', '1M']
 TARGET_LIST = ['RV', 'returns']
 REPORT_FREQS = ['15min', '30min', '1h']
 FILTERED_COLUMNS = {'RV': r"^RV_(?:\d+min|1h|1D|1W|1M)$", 'returns': r"^m\d+_(?:\d+min|1h|1D|1W|1M)$",}
+# --feature_set extended: X^S also gets the additional underlying-market features (Q_19)
 EXTENDED_SPOT_COLUMNS = r"^(?:" + "|".join(EXTENDED_SPOT_PREFIXES) + r").*(?:\d+min|1h|1D|1W|1M)$"
 FEATURE_SET = 'paper'                               # set from --feature_set in __main__ and in the workers
 MLP_HIDDEN_LAYERS = (64, 32)
@@ -93,6 +101,44 @@ def filter_market_features(features: pl.DataFrame, target: str, market: int) -> 
     return features.select(['underlying_name', 'timestamp', target] + keep)
 
 
+def check_option_features(main: pl.DataFrame, feature_columns: list, target: str) -> pl.DataFrame:
+    """Fail-fast check of the X^(S,O) sample, run once the features are forward-filled. Training drops every row with
+    a missing feature, so a feature never available for a pair with option data removes that pair from X^(S,O).
+    --feature_set paper: such a feature stops the run with an error. --feature_set extended: it is dropped, with a
+    warning. Then every pair with option data must keep usable X^(S,O) rows, else the run stops. Prints, per pair,
+    the share of rows (from the pair's first option feature on) where every feature is available."""
+    option_columns = [c for c in feature_columns if c.startswith(OPTION_PREFIXES + EXTENDED_OPTION_PREFIXES)]
+    if not option_columns:
+        return main
+    available = main.group_by('underlying_name').agg(
+        [pl.col(c).is_not_null().sum() for c in option_columns]).to_pandas().set_index('underlying_name')
+    with_options = available.index[(available > 0).any(axis=1)].tolist()
+    missing = dict((pair, [c for c in option_columns if available.loc[pair, c] == 0]) for pair in with_options)
+    missing = dict((pair, cols) for pair, cols in missing.items() if cols)
+    if missing:
+        listing = '; '.join(f'{pair}: {cols}' for pair, cols in missing.items())
+        if FEATURE_SET == 'paper':
+            raise ValueError(f'[{target}] option features never available for a pair with option data (the pair '
+                             f'would get no X^(S,O) forecast): {listing}')
+        dropped = sorted(set(c for cols in missing.values() for c in cols))
+        print(f'WARNING [{target}]: option features never available for some pairs, dropped from the extended set: '
+              f'{listing}')
+        main = main.drop(dropped)
+        feature_columns = [c for c in feature_columns if c not in dropped]
+    complete = pl.all_horizontal([pl.col(c).is_not_null() for c in feature_columns])
+    first_option = pl.any_horizontal([pl.col(c).is_not_null() for c in option_columns if c in main.columns])
+    coverage = (main.with_columns(complete.alias('_complete'), first_option.cum_max().over('underlying_name')
+                                  .alias('_listed'))
+                .filter(pl.col('_listed')).group_by('underlying_name')
+                .agg(pl.col('_complete').mean().alias('share'), pl.len().alias('rows')).sort('underlying_name'))
+    print(f'[{target}] X^(S,O) rows with every feature available, from the first option feature on: ' +
+          ', '.join(f"{r['underlying_name']} {100 * r['share']:.1f}% of {r['rows']:,}" for r in coverage.iter_rows(named=True)))
+    empty = [r['underlying_name'] for r in coverage.iter_rows(named=True) if r['share'] == 0]
+    if empty:
+        raise ValueError(f'[{target}] no X^(S,O) row with every feature available for {empty}')
+    return main
+
+
 def load_main_features(args, target: str, drop_group: str = None) -> pl.DataFrame:
     """Spot and option features of every pair on the 15-minute grid, with the 15-minute target. Features are
     forward-filled (past values only); the target never is: a bar without a realized value stays missing.
@@ -119,6 +165,9 @@ def load_main_features(args, target: str, drop_group: str = None) -> pl.DataFram
     if drop_group is not None:
         main = main.drop([c for c in main.columns if c.startswith(FEATURE_GROUPS[drop_group])])
     feature_columns = [c for c in main.columns if c not in ('underlying_name', 'timestamp', target)]
+    # complete 15-minute grid: a bar without prices adds nothing to the return or the RV of a window (the 5-minute
+    # return spanning a short gap is in the next bar), so its target is 0, flagged by _observed; the horizon target
+    # is kept when at least TARGET_MIN_COVERAGE of its bars are observed
     dtype = main.schema['timestamp']
     grid = pl.concat([pl.DataFrame({'underlying_name': name, 'timestamp': pl.datetime_range(
         g['timestamp'].min(), g['timestamp'].max(), interval=BASE_FREQ.replace('min', 'm'), eager=True,
@@ -128,6 +177,7 @@ def load_main_features(args, target: str, drop_group: str = None) -> pl.DataFram
                              pl.col(target).fill_null(0.))
     main = main.sort(['underlying_name', 'timestamp']).with_columns(
         [pl.col(c).forward_fill().over('underlying_name') for c in feature_columns])
+    main = check_option_features(main, [c for c in feature_columns if c in main.columns], target)
     if target == 'RV' and 'RV_15min' in main.columns:
         # EWMA benchmark input: EWMA of the previous bars' RV (RV_15min is the previous bar's RV: no look-ahead)
         alpha = 1 - EWMA_DAILY_DECAY ** (1 / (pd.to_timedelta('1D') / pd.to_timedelta(BASE_FREQ)))

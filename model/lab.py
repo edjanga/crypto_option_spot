@@ -71,7 +71,9 @@ class FeatureBuilder:
              freq: str = BASE_FEATURE_FREQ) -> pl.LazyFrame:
         """Lagged features. Intraday lag l: the mean of the feature over the l / freq bars before the current bar
         (Q_18; the rows are bars of length freq); a lag shorter than freq is not built. Interday lag (1W, 1M): the
-        mean over the previous calendar week / month. Every lag ends before the current bar: no look-ahead."""
+        mean over the previous calendar week / month. Every lag ends before the current bar: no look-ahead. Bars
+        where the feature is missing (e.g. the put-call ratio of a bar without a call trade) are skipped: a lag is the
+        mean of the available values in its window, missing only when the whole window is."""
         data = data.lazy().sort(['underlying_name', 'timestamp'])
         intraday_lags_exprs = []
         for lag in INTRADAY_LAGS:
@@ -79,7 +81,7 @@ class FeatureBuilder:
             if window_size < 1:
                 continue
             for feature in features:
-                intraday_lags_exprs.append(pl.col(feature).rolling_mean(window_size).shift()
+                intraday_lags_exprs.append(pl.col(feature).rolling_mean(window_size, min_samples=1).shift()
                                            .over('underlying_name').alias(f'{feature}_{lag}'))
         feature_lags = data.with_columns(intraday_lags_exprs)
         all_feature_lag_pairs = []
