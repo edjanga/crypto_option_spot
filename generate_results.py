@@ -1166,6 +1166,15 @@ if __name__ == "__main__":
     FEATURE_SET = args.feature_set
     print(args)
     print(f'targets={TARGET_LIST}, markets=[1, 0], D={D_LIST}, report_freqs={REPORT_FREQS}')
+    if args.feature_importance == 0:
+        # forecasts are appended to their CSV files: remove those of an earlier or interrupted run of the same
+        # specification first, so that old and new forecasts are never mixed
+        folder = run_folder(args)
+        stale = [f for f in os.listdir(folder) if re.fullmatch(r'(?:forecasts|metric)_\w+_market\d\.csv', f)]
+        for name in stale:
+            os.remove(f'{folder}/{name}')
+        if stale:
+            print(f'[Clean]: removed {len(stale)} forecast/metric files of an earlier run from {folder}: {stale}')
     for target in TARGET_LIST:
         if args.feature_importance == 0:
             run_for_target(target, args)
