@@ -139,13 +139,19 @@ def check_option_features(main: pl.DataFrame, feature_columns: list, target: str
     return main
 
 
+def model_pairs(args) -> list:
+    """Pairs the models are trained and evaluated on: all of constants.SYMBOLS, pooled in one model (the paper), or
+    the single pair of --pair (Q_61: one model per pair, the regimes still from the market RV of all pairs)."""
+    return [args.pair] if getattr(args, 'pair', None) else SYMBOLS
+
+
 def load_main_features(args, target: str, drop_group: str = None) -> pl.DataFrame:
     """Spot and option features of every pair on the 15-minute grid, with the 15-minute target. Features are
     forward-filled (past values only); the target never is: a bar without a realized value stays missing.
     feature_set 'paper' keeps the features of the paper, 'extended' adds the robustness features; drop_group removes
     one option feature group (Q_35)."""
     features = pl.scan_parquet(f'{args.target_path}/spot_features.parquet').filter(
-        (pl.col('target') == target) & pl.col('underlying_name').is_in(SYMBOLS)
+        (pl.col('target') == target) & pl.col('underlying_name').is_in(model_pairs(args))
         & (pl.col('freq') == BASE_FREQ)).collect()
     features = features.with_columns([pl.col('features_values').cast(pl.Float32, strict=False)])
     features = features.pivot(values='features_values',
@@ -154,7 +160,7 @@ def load_main_features(args, target: str, drop_group: str = None) -> pl.DataFram
     features = features.drop('target').with_columns(pl.col('target_values').alias(target)).drop('target_values')
     features = features.unique(maintain_order=True)
     options_features = pl.scan_parquet(f'{args.target_path}/option_features.parquet').filter(
-        pl.col('underlying_name').is_in(SYMBOLS) & (pl.col('freq') == BASE_FREQ)).collect()
+        pl.col('underlying_name').is_in(model_pairs(args)) & (pl.col('freq') == BASE_FREQ)).collect()
     options_features = options_features.with_columns([pl.col('features_values').cast(pl.Float32, strict=False)])
     options_features = options_features.pivot(values='features_values', index=['underlying_name', 'timestamp'],
                                               on='features', aggregate_function='first')
@@ -175,6 +181,9 @@ def load_main_features(args, target: str, drop_group: str = None) -> pl.DataFram
     main = grid.join(main, on=['underlying_name', 'timestamp'], how='left')
     main = main.with_columns(pl.col(target).is_not_null().cast(pl.Int32).alias('_observed'),
                              pl.col(target).fill_null(0.))
+    # NaN (e.g. 0 / 0) is treated as missing, like null: forward-filled here, and seen by check_option_features
+    main = main.with_columns([pl.col(c).fill_nan(None) for c in feature_columns
+                              if main.schema[c] in (pl.Float32, pl.Float64)])
     main = main.sort(['underlying_name', 'timestamp']).with_columns(
         [pl.col(c).forward_fill().over('underlying_name') for c in feature_columns])
     main = check_option_features(main, [c for c in feature_columns if c in main.columns], target)
@@ -301,7 +310,7 @@ def winsorise_vectorized(df: pd.DataFrame, group_col: str = 'unique_id', exclude
 
 
 def train_one_window(date, features, regression: str, market: int, D: str, target: str, freq: str, L_days: int,
-                     feature_set: str = 'paper'):
+                     feature_set: str = 'paper', objective: str = 'l2'):
     global FEATURE_SET
     FEATURE_SET = feature_set                       # workers are separate processes
     torch.set_num_threads(1)
@@ -362,8 +371,10 @@ def train_one_window(date, features, regression: str, market: int, D: str, targe
         else:
             # LightGBM: fixed number of trees (no early stopping, hence no validation split), L2 loss: the forecasts
             # target the conditional mean (Q_25)
+            # --objective l1 (Q_61): absolute-error loss, the forecasts then target the conditional median
             lgb_model = lgb.LGBMRegressor(force_col_wise=True, learning_rate=1e-1, n_estimators=500,
-                                          n_jobs=1, subsample=0.8, colsample_bytree=0.8)
+                                          n_jobs=1, subsample=0.8, colsample_bytree=0.8,
+                                          objective='l1' if objective == 'l1' else 'regression')
             lgb_model.fit(train_X[feature_cols], train_X['y'])
             model = {'estimator': lgb_model, 'name': 'LGBMRegressor', 'feature_cols': feature_cols,
                      'last_date': last_date, 'fill_values': None}
@@ -515,6 +526,10 @@ def run_tag(args, include_fi: bool = False) -> str:
         tag += f'_refit{args.refit}'
     if args.L != '3M':
         tag += f'_L{args.L}'
+    if getattr(args, 'objective', 'l2') != 'l2':
+        tag += f'_objective-{args.objective}'
+    if getattr(args, 'pair', None):
+        tag += f'_pair-{args.pair}'
     return tag
 
 
@@ -562,7 +577,7 @@ def run_for_target(target: str, args):
         trained_models = dict(Parallel(n_jobs=args.cpu_count, backend='loky')(
             delayed(train_one_window)(
                 date, main_features_by_D[(D, freq)].filter(date_masks[(date, D, freq)]), regression, market, D,
-                target, freq, L_days, args.feature_set)
+                target, freq, L_days, args.feature_set, args.objective)
             for date, regression, market, D, freq in date_grid_regressions_markets_Ds_freqs
         ))
     date_grid_np = np.array(date_grid)
@@ -846,7 +861,7 @@ def run_feature_importance(target_path: str, target: str, args) -> pd.DataFrame:
                           total=len(training_windows))):
         trained_models = dict(Parallel(n_jobs=args.cpu_count, backend='loky')(delayed(train_one_window)(
             date, main_features_by_D[(D, freq)].filter(date_masks[(date, D, freq)]), regression_type,
-            market, D, target, freq, L_days, args.feature_set)
+            market, D, target, freq, L_days, args.feature_set, args.objective)
             for date, D, regression_type, freq, market in training_windows))
     date_grid_np = np.array(date_grid)
     end = np.datetime64(args.end_date)
@@ -1156,6 +1171,10 @@ if __name__ == "__main__":
                              'expanding thresholds (Q_28).')
     parser.add_argument('--regime_measure', type=str, default='raw', choices=['raw', 'logz', 'btc'],
                         help='Market RV: raw cross-sectional mean (the paper), mean standardized log RV, BTC (Q_29).')
+    parser.add_argument('--objective', type=str, default='l2', choices=['l2', 'l1'],
+                        help='Q_61: training loss of LightGBM (l1: absolute error; the MLP keeps the squared error).')
+    parser.add_argument('--pair', type=str, default=None, choices=SYMBOLS,
+                        help='Q_61: train and evaluate on this pair only (per-pair model) instead of all pairs pooled.')
     parser.add_argument('--fi_method', type=str, default='permutation', choices=list(FI_METHODS),
                         help='Perturbation of the feature importance (Q_31).')
     parser.add_argument('--fi_grouping', type=str, default='feature', choices=['feature', 'base'],

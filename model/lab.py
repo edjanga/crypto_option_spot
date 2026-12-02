@@ -127,7 +127,8 @@ class FeatureBuilder:
         """Trade-implied dealer exposures summed over the contracts and snapshots of every bar: a flow, not an
         inventory (Q_12). data: the snapshots with a new trade, netDealerExposure = -trade sign x volume.
         extended (Q_14, Q_15): expo_{x}_share = sum / sum of absolute values (signed share in [-1, 1], free of
-        units, multipliers and currencies) and expo_{x}_short / expo_{x}_long by maturity (SHORT_MATURITY_DAYS)."""
+        units, multipliers and currencies), expo_{x}_short / expo_{x}_long by maturity (SHORT_MATURITY_DAYS) and
+        expo_{x}_atm / expo_{x}_wing by moneyness (|k| <= NEAR_ATM_LOG_MONEYNESS or not)."""
         expressions = self.exposure_expressions('netDealerExposure')
         data = data.with_columns([e.alias(name) for name, e in expressions.items()])
         short = pl.col('tau') < SHORT_MATURITY_DAYS / 360
@@ -136,6 +137,9 @@ class FeatureBuilder:
             aggs += [(pl.col(x).sum() / pl.col(x).abs().sum()).alias(f'expo_{x}_share') for x in EXPOSURE]
             aggs += [pl.col(x).filter(short).sum().alias(f'expo_{x}_short') for x in EXPOSURE]
             aggs += [pl.col(x).filter(~short).sum().alias(f'expo_{x}_long') for x in EXPOSURE]
+            near = pl.col('moneyness').abs() <= NEAR_ATM_LOG_MONEYNESS
+            aggs += [pl.col(x).filter(near).sum().alias(f'expo_{x}_atm') for x in EXPOSURE]
+            aggs += [pl.col(x).filter(~near).sum().alias(f'expo_{x}_wing') for x in EXPOSURE]
         return self._bars(data, freq, aggs)
 
     def inventory_exposure(self, quotes: pl.LazyFrame, freq: str) -> pl.LazyFrame:
@@ -191,7 +195,8 @@ class FeatureBuilder:
         DITM ('retail'): is_{group} = 1 for the group with the most new trades in the bar (Q_16: ties go to the first
         group in the order informed, institutional, retail; a bar without trade has all indicators at zero, set
         when the bars are completed in generate_features.py). extended: share_{group}, the share of the bar's
-        new trades in each group."""
+        new trades in each group, and share_entropy, the entropy of these shares (0: one group only; log 3: even;
+        missing in a bar without trade)."""
         group = pl.when(pl.col('moneyness_label').is_in(['ATM', 'ITM'])).then(pl.lit('informed')) \
             .when(pl.col('moneyness_label') == 'OTM').then(pl.lit('institutional')).otherwise(pl.lit('retail'))
         groups = ['informed', 'institutional', 'retail']
@@ -203,6 +208,10 @@ class FeatureBuilder:
                                    for i, g in enumerate(groups)])
         if extended:
             out = out.with_columns([(pl.col(f'n_{g}') / total).alias(f'share_{g}') for g in groups])
+            out = out.with_columns((-pl.sum_horizontal([pl.when(pl.col(f'share_{g}') > 0)
+                                                        .then(pl.col(f'share_{g}') * pl.col(f'share_{g}').log())
+                                                        .otherwise(0.) for g in groups]))
+                                   .alias('share_entropy'))
         return out.drop([f'n_{g}' for g in groups])
 
     def implied_volatility(self, quotes: pl.LazyFrame, freq: str) -> pl.LazyFrame:

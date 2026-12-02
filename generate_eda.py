@@ -318,7 +318,14 @@ class EDA:
         category = pl.sum_horizontal([(pl.col('moneyness') > b).cast(pl.Int8) for b in MONEYNESS_LOG_BINS])
         stale = (mid == mid.shift().over('symbol')) & (pl.col('timestamp').dt.date() ==
                                                        pl.col('timestamp').shift().over('symbol').dt.date())
+        # Q_7: a trade is detected when the contract's last traded price changes (as in generate_features.py)
+        previous_last = pl.col('last_price').shift().over('symbol')
+        trade = (pl.col('last_price').is_not_null() & previous_last.is_not_null()
+                 & (pl.col('last_price') != previous_last)) if 'last_price' in names else pl.lit(False)
+        open_interest = pl.col('open_interest').cast(pl.Float64) if 'open_interest' in names \
+            else pl.lit(None, dtype=pl.Float64)
         chain = chain.sort(['symbol', 'timestamp']).with_columns(
+            trade.alias('trade'), open_interest.alias('oi'),
             maturity.alias('maturity'), category.alias('category'), valid.alias('valid'), stale.alias('stale'),
             ((pl.col('bid_amount') + pl.col('ask_amount')) / 2 if 'bid_amount' in names else pl.lit(None))
             .alias('quoted_size'), (spread / mid).alias('relative_spread'), days.alias('days'))
@@ -328,7 +335,9 @@ class EDA:
             pl.col('quoted_size').filter(pl.col('valid')).sum().alias('size_sum'),
             mid.is_null().sum().alias('n_missing_mid'), (bid <= 0).sum().alias('n_zero_bid'),
             (spread < 0).sum().alias('n_crossed'), (pl.col('days') <= 0).sum().alias('n_expired'),
-            pl.col('stale').sum().alias('n_stale'), pl.col('timestamp').n_unique().alias('n_snapshots_batch'))
+            pl.col('stale').sum().alias('n_stale'), pl.col('timestamp').n_unique().alias('n_snapshots_batch'),
+            pl.col('trade').sum().alias('n_trades'), pl.col('oi').sum().alias('oi_sum'),
+            pl.col('oi').is_not_null().sum().alias('n_oi'))
 
     def option_quality(self) -> pd.DataFrame:
         """Q_7 and Q_9, per pair, option type, maturity bucket and moneyness category: observations, share of valid
@@ -392,7 +401,10 @@ class EDA:
                 rows.append(dict(pair=pair, interval=interval, mean_daily_rv=float(daily['r2'].mean()) * RV_SCALE))
         return pd.DataFrame(rows)
 
-    def robustness(self) -> None:
+    def write_coverage(self) -> None:
+        """Q_5: data_coverage.tex (per pair) and, once the forecasts exist, data_coverage_horizons.tex (per pair and
+        horizon: first X^S and X^(S,O) forecast, last forecast and end of its target window). Run it after
+        generate_results.py and csv_2_parquet.py, so that it reads the forecasts of the current run."""
         folder = f'{self._target_path}/crypto_option_spot'
         coverage = self.coverage()
         coverage.to_csv(f'{folder}/data_coverage.csv', index=False)
@@ -405,6 +417,80 @@ class EDA:
         table.columns = ['Pair', 'Spot from', 'Spot to', 'Options from', 'Options to', 'Option days'] + \
             (['First forecast'] if oos else [])
         write_file(f'{folder}/data_coverage.tex', table.to_latex(index=False, na_rep='--'))
+        if oos:
+            days = {'1D': 1, '1W': 7, '1M': 30}
+            horizons = coverage.dropna(subset=['D']).copy()
+            horizons['order'] = horizons['pair'].map(OPTION_PAIRS.index)
+            horizons['h'] = horizons['D'].map(list(days).index)
+            horizons = horizons.sort_values(['order', 'h'])
+            date_of = lambda column: pd.to_datetime(horizons[column], utc=True).dt.date if column in horizons else None
+            last = pd.concat([pd.to_datetime(horizons[c], utc=True) for c in horizons if c.startswith('oos_last')],
+                             axis=1).max(axis=1)
+            out = pd.DataFrame({
+                'Pair': horizons['pair'].map(pair_label), 'Horizon': horizons['D'].str.lower(),
+                'Options from': horizons['options_first'],
+                'First $X^S$ forecast': date_of('oos_first_X^S'),
+                'First $X^{(S,O)}$ forecast': date_of('oos_first_X^(S,O)'),
+                'Last forecast': last.dt.date,
+                'Last target end': (last + pd.to_timedelta(horizons['D'].map(days), unit='D')).dt.date})
+            write_file(f'{folder}/data_coverage_horizons.tex', out.to_latex(index=False, na_rep='--'))
+        print(f'[EXPORT]: coverage tables exported to {folder}.')
+
+    def forward_moneyness(self, hour_only: bool = True) -> pd.DataFrame:
+        """Q_6: sensitivity of the moneyness categories to the forward. For every snapshot (on the hour) and expiry,
+        the put-call parity forward F = K* + C - P at the strike K* where the call and put prices are closest (prices
+        in USD, r = 0), as in Step 1 of the Crypto SVIX; then the share of quotes whose moneyness category (and ATM
+        membership) changes when k = log(K/F) replaces k = log(K/S), and the basis log(F/S)."""
+        rows = []
+        for pair in OPTION_PAIRS:
+            paths = self._option_paths(pair)
+            if not paths:
+                continue
+            parts = []
+            for i in range(0, len(paths), FILES_PER_BATCH):
+                chain = pl.scan_parquet(paths[i:i + FILES_PER_BATCH]).filter(in_sample())
+                if hour_only:
+                    chain = chain.filter(pl.col('timestamp').dt.minute() == 0)
+                chain = chain.filter((pl.col('mid_price') > 0) & (pl.col('expiration') > pl.col('timestamp')))
+                parts.append(collect_fast(chain.select(['timestamp', 'expiration', 'type', 'moneyness', 'mid_price',
+                                                        'underlying_price'])))
+            chain = pl.concat(parts)
+            coin = chain.select((pl.col('mid_price') / pl.col('underlying_price')).median()).item() < 1e-4
+            chain = chain.with_columns(
+                (pl.col('mid_price') * (pl.col('underlying_price') if coin else 1.)).alias('mid_usd'),
+                (pl.col('underlying_price') * (-pl.col('moneyness')).exp()).alias('K'),
+                (-pl.col('moneyness')).alias('k_spot'))
+            keys = ['timestamp', 'expiration']
+            legs = chain.with_columns(pl.col('K').round(6).alias('K_round')).group_by(keys + ['K_round']).agg(
+                pl.col('mid_usd').filter(pl.col('type') == 'call').first().alias('C'),
+                pl.col('mid_usd').filter(pl.col('type') == 'put').first().alias('P'),
+                pl.col('K').first()).drop_nulls(['C', 'P'])
+            forward = (legs.with_columns((pl.col('C') - pl.col('P')).abs().alias('gap')).sort('gap')
+                       .group_by(keys).first()
+                       .select(keys + [(pl.col('K') + pl.col('C') - pl.col('P')).alias('F')])
+                       .filter(pl.col('F') > 0))
+            chain = chain.join(forward, on=keys, how='inner').with_columns(
+                (pl.col('K') / pl.col('F')).log().alias('k_forward'),
+                (pl.col('F') / pl.col('underlying_price')).log().alias('basis'))
+            category = lambda k: pl.sum_horizontal([(pl.col(k) > b).cast(pl.Int8) for b in MONEYNESS_LOG_BINS])
+            atm = lambda k: (pl.col(k) > MONEYNESS_LOG_BINS[1]) & (pl.col(k) <= MONEYNESS_LOG_BINS[2])
+            stats = chain.select(
+                pl.len().alias('quotes'), (100 * pl.col('basis').mean()).alias('mean_basis'),
+                (100 * pl.col('basis').abs().median()).alias('median_abs_basis'),
+                (100 * (category('k_spot') != category('k_forward')).mean()).alias('reclassified'),
+                (100 * (atm('k_spot') != atm('k_forward')).mean()).alias('atm_changed')).row(0, named=True)
+            rows.append(dict(pair=pair, **stats))
+        return pd.DataFrame(rows)
+
+    def robustness(self) -> None:
+        folder = f'{self._target_path}/crypto_option_spot'
+        self.write_coverage()
+        forward = self.forward_moneyness()
+        forward.to_csv(f'{folder}/forward_moneyness.csv', index=False)
+        write_file(f'{folder}/forward_moneyness.tex', forward.assign(pair=forward['pair'].map(pair_label)).rename(
+            columns={'pair': 'Pair', 'quotes': 'Quotes', 'mean_basis': r'Mean $\log(F/S)$ (\%)',
+                     'median_abs_basis': r'Median $|\log(F/S)|$ (\%)', 'reclassified': r'Reclassified (\%)',
+                     'atm_changed': r'ATM changed (\%)'}).to_latex(index=False, float_format='%.2f'))
         quality = self.option_quality()
         quality.to_csv(f'{folder}/option_quality.csv', index=False)
         by_maturity = quality.groupby(['pair', 'maturity']).apply(lambda g: pd.Series({
@@ -412,13 +498,19 @@ class EDA:
             'Rel. spread (\\%)': 100 * (g['mean_relative_spread'] * g['n_valid']).sum() / g['n_valid'].sum(),
             'Size': (g['mean_quoted_size'] * g['n_valid']).sum() / g['n_valid'].sum(),
             'Stale (\\%)': 100 * g['n_stale'].sum() / g['n'].sum(), 'Crossed (\\%)': 100 * g['n_crossed'].sum() / g['n'].sum(),
-            'Zero bid (\\%)': 100 * g['n_zero_bid'].sum() / g['n'].sum()}), include_groups=False)
+            'Zero bid (\\%)': 100 * g['n_zero_bid'].sum() / g['n'].sum(),
+            'Trades': g['n_trades'].sum(),
+            'Open int.': g['oi_sum'].sum() / g['n_oi'].sum() if g['n_oi'].sum() > 0 else np.nan}),
+            include_groups=False)
         by_maturity = by_maturity.reset_index()                          # paper order: pairs, then maturities
         by_maturity = by_maturity.assign(order=by_maturity['pair'].map(OPTION_PAIRS.index),
                                          bucket=by_maturity['maturity'].map(['0DTE', '<7d', '7-30d', '>30d'].index))
         by_maturity = by_maturity.sort_values(['order', 'bucket']).drop(columns=['order', 'bucket'])
         by_maturity = by_maturity.assign(pair=lambda x: x['pair'].map(pair_label))
         by_maturity['Observations'] = by_maturity['Observations'].astype(int).map('{:,}'.format)
+        by_maturity['Trades'] = by_maturity['Trades'].astype(int).map('{:,}'.format)
+        if by_maturity['Open int.'].isna().all():          # no open interest in the chain files
+            by_maturity = by_maturity.drop(columns='Open int.')
         write_file(f'{folder}/option_quality.tex', by_maturity.rename(columns={'pair': 'Pair', 'maturity': 'Maturity'})
                    .to_latex(index=False, float_format='%.2f').replace('<7d', '$<$7d').replace('>30d', '$>$30d'))
         spot = self.spot_cleaning()
@@ -457,7 +549,8 @@ if __name__ == '__main__':
                         default='../data_centre')
     parser.add_argument('--cpu_count', type=int, default=None,
                         help='Number of CPUs polars may use (default: all the CPUs it can see).')
-    parser.add_argument('--table', type=str, default='both', choices=['option', 'spot', 'both', 'robustness', 'all'],
+    parser.add_argument('--table', type=str, default='both',
+                        choices=['option', 'spot', 'both', 'robustness', 'all', 'coverage'],
                         help='Summary table(s) to export; robustness: coverage (Q_5), option liquidity and data '
                              'quality (Q_7, Q_9), spot cleaning (Q_9) and RV signature (Q_8).')
     args = parser.parse_args()
@@ -469,3 +562,5 @@ if __name__ == '__main__':
         eda_obj.summary(options=False)
     if args.table in ('robustness', 'all'):
         eda_obj.robustness()
+    if args.table == 'coverage':                # after the forecasts of the current run exist (Q_5)
+        eda_obj.write_coverage()

@@ -201,7 +201,25 @@ def paired_tests(errors: pd.DataFrame) -> pd.DataFrame:
         scale = g['abs_e_S'].mean()
         records.append(dict(target=target, underlying_name=pair, D=D, n=len(d), mean_d=mean, se=se, dm_t=t, p_value=p,
                             ci_low=low, ci_high=high, relative_gain=mean / scale if scale else np.nan))
-    return pd.DataFrame(records)
+    out = pd.DataFrame(records)
+    # multiple comparisons (Q_27, Q_62): Holm adjustment of the p-values over the pair-horizon tests of each target
+    # (the pooled tests are adjusted separately, over the horizons)
+    out['p_holm'] = np.nan
+    for (target, is_pooled), g in out.groupby(['target', out['underlying_name'] == 'pooled']):
+        out.loc[g.index, 'p_holm'] = holm(g['p_value'].to_numpy(dtype=float))
+    return out
+
+
+def holm(p: np.ndarray) -> np.ndarray:
+    """Holm step-down adjusted p-values (missing p-values stay missing)."""
+    adjusted = np.full(len(p), np.nan)
+    ok = np.flatnonzero(~np.isnan(p))
+    m = len(ok)
+    running = 0.
+    for rank, i in enumerate(ok[np.argsort(p[ok])]):
+        running = max(running, min(1., (m - rank) * p[i]))
+        adjusted[i] = running
+    return adjusted
 
 
 def metrics_latex(metrics: pd.DataFrame, target: str) -> str:
@@ -227,8 +245,9 @@ def metrics_latex(metrics: pd.DataFrame, target: str) -> str:
 
 
 def tests_latex(tests: pd.DataFrame, target: str) -> str:
-    lines = [r'\begin{tabular}{llrrrr}', r'\toprule',
-             r'Pair & Horizon & Gain (\%) & DM $t$ & $p$-value & 95\% block-bootstrap CI \\', r'\midrule']
+    lines = [r'\begin{tabular}{llrrrrr}', r'\toprule',
+             r'Pair & Horizon & Gain (\%) & DM $t$ & $p$-value & Holm $p$-value & 95\% block-bootstrap CI \\',
+             r'\midrule']
     t = tests[tests['target'] == target]
     for pair in PAIR_ORDER + ['pooled']:
         for i, D in enumerate(DAYS):
@@ -238,7 +257,8 @@ def tests_latex(tests: pd.DataFrame, target: str) -> str:
             r = g.iloc[0]
             gain = 'NaN' if pd.isna(r['relative_gain']) else f"{100 * r['relative_gain']:.2f}"
             lines.append(f"{(PAIR_LABELS.get(pair, 'Pooled')) if i == 0 else ''} & {HORIZON_LABELS[D]} & {gain} & "
-                         f"{r['dm_t']:.2f} & {r['p_value']:.3f} & [{r['ci_low']:.2e}, {r['ci_high']:.2e}]" + r' \\')
+                         f"{r['dm_t']:.2f} & {r['p_value']:.3f} & {r['p_holm']:.3f} & [{r['ci_low']:.2e}, {r['ci_high']:.2e}]"
+                         + r' \\')
     lines += [r'\bottomrule', r'\end{tabular}']
     return '\n'.join(lines) + '\n'
 

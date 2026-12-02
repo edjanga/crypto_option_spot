@@ -1525,6 +1525,12 @@ if __name__ == '__main__':
     parser.add_argument('--signal', type=str, default='svix', choices=['svix', 'contract'],
                         help='contract: also trade the contract-specific signal, each straddle\'s own implied '
                              'volatility against the forecast volatility (Q_51, Q_52).')
+    parser.add_argument('--svix_run', type=str, default=None,
+                        help='Q_40 - Q_42: read crypto_option_spot/svix_<svix_run>.parquet (a robustness run of '
+                             'generate_svix.py, e.g. smile_smoothing-False) instead of svix.parquet.')
+    parser.add_argument('--svix_fixed', type=int, default=0,
+                        help='Q_38: 1: the aggregated signal is the fixed BTC/ETH aggregate (aggregated = 2 of '
+                             'generate_svix.py) instead of the mean over the pairs available at each time.')
     parser.add_argument('--primary_svix', type=str, default='aggregated', choices=['aggregated', 'pair'],
                         help='pair: report pair-specific SVIX in the main tables and aggregated SVIX as robustness '
                              '(Q_63).')
@@ -1536,7 +1542,7 @@ if __name__ == '__main__':
     print(args)
     # a robustness run writes its tables, figures and daily P&L to its own folders
     defaults = dict(selection='whole', calibration='daily', atm_band='calibrated', delta_hedge=0, capital='premium',
-                    signal='svix', primary_svix='aggregated', regime_method='full')
+                    signal='svix', primary_svix='aggregated', regime_method='full', svix_run=None, svix_fixed=0)
     run_tag = '_'.join(f'{k}-{getattr(args, k)}' for k, v in defaults.items() if getattr(args, k) != v)
     out_folder = f'{args.target_path}/crypto_option_spot' + (f'/pnl_runs/{run_tag}' if run_tag else '')
     figure_folder = './figures' + (f'/{run_tag}' if run_tag else '')
@@ -1637,12 +1643,19 @@ if __name__ == '__main__':
         lagged.columns.names = rv_data.columns.names
         data_per_target['RV'] = \
             pd.concat([rv_data.drop(columns='values', level=0), lagged], axis=1).sort_index(axis=1)
-    svix_parquet = f'{args.target_path}/crypto_option_spot/svix.parquet'
+    svix_parquet = f'{args.target_path}/crypto_option_spot/svix' + (f'_{args.svix_run}' if args.svix_run else '') + \
+        '.parquet'
+    if not os.path.exists(svix_parquet):
+        raise FileNotFoundError(f'{svix_parquet} does not exist: run generate_svix.py with the matching options first.')
+    print(f'Crypto SVIX from {svix_parquet}' + (' (fixed BTC/ETH aggregate)' if args.svix_fixed else ''), flush=True)
     lazy = pl.scan_parquet(svix_parquet)
     lazy = lazy.filter((pl.col('timestamp') >= pl.lit(load_start_ts)) & (pl.col('timestamp') < pl.lit(end_ts)))
     svix = lazy.collect().to_pandas()
     svix = svix.set_index(['aggregated', 'underlying_name', 'D', 'timestamp'])
-    svix_agg = svix.xs(1, axis=0, level=0, drop_level=False)
+    if args.svix_fixed:                         # Q_38: the fixed BTC/ETH aggregate stands in for Crypto SVIX
+        svix_agg = svix.xs(2, axis=0, level=0, drop_level=False).rename(index={2: 1}, level='aggregated')
+    else:
+        svix_agg = svix.xs(1, axis=0, level=0, drop_level=False)
     svix_non_agg = svix.xs(0, axis=0, level=0, drop_level=False)
     svix = pd.concat([svix_agg, svix_non_agg])
     svix = svix.loc[svix.index.get_level_values('timestamp').normalize().isin(load_range), :]
