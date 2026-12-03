@@ -12,6 +12,7 @@ from pathlib import Path
 import pandas as pd
 import numpy as np
 from constants import DOTM, OTM, ITM, DITM, LABELS, SYMBOLS
+from model.lab import last_price_in_quote_units
 import polars as pl
 
 # pairs (columns) of the option summary table, in this order
@@ -318,10 +319,11 @@ class EDA:
         category = pl.sum_horizontal([(pl.col('moneyness') > b).cast(pl.Int8) for b in MONEYNESS_LOG_BINS])
         stale = (mid == mid.shift().over('symbol')) & (pl.col('timestamp').dt.date() ==
                                                        pl.col('timestamp').shift().over('symbol').dt.date())
-        # Q_7: a trade is detected when the contract's last traded price changes (as in generate_features.py)
-        previous_last = pl.col('last_price').shift().over('symbol')
-        trade = (pl.col('last_price').is_not_null() & previous_last.is_not_null()
-                 & (pl.col('last_price') != previous_last)) if 'last_price' in names else pl.lit(False)
+        # Q_7: a trade is detected when the contract's last traded price changes, with the rule of generate_features.py
+        if 'last_price' in names:
+            chain, trade, _ = last_price_in_quote_units(chain)
+        else:
+            trade = pl.lit(False)
         open_interest = pl.col('open_interest').cast(pl.Float64) if 'open_interest' in names \
             else pl.lit(None, dtype=pl.Float64)
         chain = chain.sort(['symbol', 'timestamp']).with_columns(

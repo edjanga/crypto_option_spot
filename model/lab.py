@@ -23,6 +23,52 @@ def n_bars(span: str, freq: str) -> int:
     return int(pd.to_timedelta(span) // pd.to_timedelta(freq))
 
 
+COIN_QUOTE_THRESHOLD = 1e-4     # median mid / underlying below this: the option is quoted in coin (inverse option)
+COIN_TICK = 1e-4                # Deribit tick of coin-quoted options (0.0001; 0.0005 above 0.005 is a multiple of it)
+
+
+def last_price_in_quote_units(frame: pl.LazyFrame, label: str = '') -> tuple:
+    """Trade detection on the chain snapshots (Q_13). Returns (frame, new_trade, mode): frame with last_price in the
+    units of mid_price, and new_trade, a boolean expression (on a frame sorted by symbol and timestamp) that is true at
+    the first snapshot where a contract's last traded price changes.
+    For coin-quoted options whose last_price is stored in USD (median last / mid above 100), last_price is converted
+    back to coin by dividing by underlying_price: in USD it moves with the index at every snapshot, and would count a
+    trade at almost every snapshot and compare a USD price with a coin mid-quote. If the converted prices lie on the
+    tick grid (the conversion used underlying_price), they are rounded to it and compared exactly; otherwise a change
+    counts as a trade only above max(half a tick, 0.1% of the previous price), to ignore the conversion noise."""
+    stats = frame.select(
+        (pl.col('mid_price') / pl.col('underlying_price')).filter(pl.col('mid_price') > 0).median().alias('mid_s'),
+        (pl.col('last_price') / pl.col('mid_price')).filter((pl.col('mid_price') > 0) & (pl.col('last_price') > 0))
+        .median().alias('last_mid')).collect().row(0, named=True)
+    coin = stats['mid_s'] is not None and stats['mid_s'] < COIN_QUOTE_THRESHOLD
+    last_usd = coin and stats['last_mid'] is not None and stats['last_mid'] > 100
+    tolerance = False
+    if last_usd:
+        frame = frame.with_columns((pl.col('last_price') / pl.col('underlying_price')).alias('last_price'))
+        ticks = pl.col('last_price') / COIN_TICK
+        on_grid = frame.select(((ticks - ticks.round()).abs() < 1e-3).filter(pl.col('last_price') > 0).mean()) \
+            .collect().item()
+        if on_grid is not None and on_grid > .9:
+            frame = frame.with_columns((ticks.round() * COIN_TICK).alias('last_price'))
+            mode = f'coin-quoted, last_price in USD: divided by underlying_price and rounded to the tick ' \
+                   f'({100 * on_grid:.1f}% on the grid)'
+        else:
+            tolerance = True
+            mode = f'coin-quoted, last_price in USD: divided by underlying_price, changes below max(half a tick, 0.1%) ' \
+                   f'ignored ({100 * (on_grid or 0):.1f}% on the grid)'
+    else:
+        mode = 'last_price in the units of mid_price' + (' (coin)' if coin else '')
+    last, previous = pl.col('last_price'), pl.col('last_price').shift().over('symbol')
+    new_trade = last.is_not_null() & previous.is_not_null()
+    if tolerance:
+        new_trade = new_trade & ((last - previous).abs() > pl.max_horizontal(pl.lit(COIN_TICK / 2), 1e-3 * previous.abs()))
+    else:
+        new_trade = new_trade & (last != previous)
+    if label:
+        print(f'[{label}] trade detection: {mode}', flush=True)
+    return frame, new_trade, mode
+
+
 class FeatureBuilder:
     def __init__(self):
         pass
