@@ -321,7 +321,7 @@ class EDA:
                                                        pl.col('timestamp').shift().over('symbol').dt.date())
         # Q_7: a trade is detected when the contract's last traded price changes, with the rule of generate_features.py
         if 'last_price' in names:
-            chain, trade, _ = last_price_in_quote_units(chain)
+            chain, trade, _, _ = last_price_in_quote_units(chain)
         else:
             trade = pl.lit(False)
         open_interest = pl.col('open_interest').cast(pl.Float64) if 'open_interest' in names \
