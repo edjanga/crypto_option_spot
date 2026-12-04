@@ -4,7 +4,7 @@ import shutil
 from constants import *
 import polars as pl
 import pandas as pd
-from model.lab import FeatureBuilder, pl_every
+from model.lab import FeatureBuilder, pl_every, last_price_in_quote_units
 from itertools import product
 from typing import List
 from datetime import datetime
@@ -179,6 +179,8 @@ if __name__ == '__main__':
                 coin = ratio is not None and ratio < COIN_QUOTE_THRESHOLD
                 options = options.with_columns(
                     (pl.col('mid_price') * (pl.col('underlying_price') if coin else 1.)).alias('mid_usd'))
+                # last_price in the units of mid_price (coin for inverse options), and the trade rule (Q_13)
+                options, new_trade, _ = last_price_in_quote_units(options, label=f'{symbol} {window}')
                 keep = ['underlying_name', 'symbol', 'timestamp', 'type', 'moneyness', 'tau', 'last_price', 'mid_price',
                         'mid_usd', 'spread', 'volume', 'gamma', 'mark_iv', 'underlying_price'] + \
                        (['delta'] if 'delta' in names else [])
@@ -190,10 +192,7 @@ if __name__ == '__main__':
                 # and classified against the mid-quote of the previous snapshot (the quote prevailing before the
                 # trade); a trade at that mid-quote is not classified. A stale last price is therefore never counted
                 # twice. Repeated trades at an unchanged price within five minutes cannot be seen in the snapshots.
-                previous_last = pl.col('last_price').shift().over('symbol')
                 previous_mid = pl.col('mid_price').shift().over('symbol')
-                new_trade = pl.col('last_price').is_not_null() & previous_last.is_not_null() & \
-                    (pl.col('last_price') != previous_last)
                 snapshots = snapshots.with_columns(
                     pl.when(new_trade & (pl.col('last_price') > previous_mid)).then(1)
                     .when(new_trade & (pl.col('last_price') < previous_mid)).then(-1).otherwise(None).alias('trade'))

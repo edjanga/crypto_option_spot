@@ -378,6 +378,11 @@ def train_one_window(date, features, regression: str, market: int, D: str, targe
             lgb_model.fit(train_X[feature_cols], train_X['y'])
             model = {'estimator': lgb_model, 'name': 'LGBMRegressor', 'feature_cols': feature_cols,
                      'last_date': last_date, 'fill_values': None}
+        # a variance forecast cannot be negative: RV forecasts are floored at the smallest positive realized RV of the
+        # training window (unfloored, the MLP and HAR give negative forecasts on some days, which the trading rule
+        # would read as a zero volatility forecast, i.e. a sell signal)
+        positive = train_X['y'] > 0
+        model['rv_floor'] = float(train_X.loc[positive, 'y'].min()) if target == 'RV' and positive.any() else None
         return (date, regression, market, D, freq), (model, avg_1s)
     except Exception as e:
         print(f"WARNING: training window ({date}, {regression}, market={market}, D={D}, freq={freq}) failed "
@@ -423,6 +428,8 @@ def evaluate_one_window(model, regression: str, target: str, freq: str, n_steps_
         inputs = test_X[feature_cols].replace([np.inf, -np.inf], np.nan).fillna(model['fill_values'])
         inputs = inputs.clip(lower=model['clip'][0], upper=model['clip'][1], axis=1)
         predictions[model['name']] = estimator.predict(inputs.to_numpy(dtype=float))
+    if target == 'RV' and model.get('rv_floor') is not None:
+        predictions[model['name']] = np.maximum(predictions[model['name']], model['rv_floor'])
     predictions = predictions.set_index(['unique_id', 'ds'])
     tmp_model = [predictions]
     test_y = test_X[[target, 'ds', 'unique_id']].set_index(['unique_id', 'ds']).rename(columns={target: 'y'})

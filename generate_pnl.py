@@ -725,6 +725,14 @@ def _aggregated_key(target: str, value) -> str:
     return str(int(float(value)))
 
 
+def align_markets(frame: pd.DataFrame) -> pd.DataFrame:
+    """Keeps, for every column group that differs only by market, the days on which both markets have a P&L."""
+    levels = [i for i, name in enumerate(frame.columns.names) if name != 'market']
+    present = frame.notna()
+    common = present.T.groupby(level=levels).transform('all').T
+    return frame.where(common)
+
+
 def paper_pnl_statistics(pnl: dict, pnl_long: pd.DataFrame) -> pd.DataFrame:
     """Daily mean P&L, annualized Sharpe ratio and probabilistic Sharpe ratio of every (target, aggregated,
     transaction_fees, spread, underlying_name, D, market), unconditional (vol_regime 'all') and by volatility regime,
@@ -1925,6 +1933,9 @@ if __name__ == '__main__':
                          .then(pl.lit(rf'\textit{{{VOL_REGIMES[1].lower()}}}'))
                          .otherwise(pl.lit(rf'\textit{{{VOL_REGIMES[2].lower()}}}')).alias('vol_regime')))
     rv = rv.drop(['q33', 'q66', 'RV'])
+    # X^S and X^(S,O) are compared on the same days: for SOL/USDT and BNB/USDT the X^S strategy also trades before the
+    # first X^(S,O) forecast, which made the two Sharpe ratios of a cell cover different periods
+    pnl = {target: align_markets(frame) for target, frame in pnl.items()}
     pnl_returns = \
         pnl['returns'].droplevel(0, 1).stack('D', future_stack=True).stack('market', future_stack=True).stack()
     pnl_returns = pd.DataFrame(pnl_returns).rename(columns={0: 'returns'}).reset_index()
