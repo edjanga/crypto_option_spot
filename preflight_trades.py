@@ -1,7 +1,8 @@
 """Preflight of the trade detection (Q_13), run before the features: for every option chain file, the storage mode of
 the prices and the share of snapshots with a new trade, with the rule of generate_features.py. Exits with status 1 if
 a BTC or ETH file is not stored in USD at the underlying price (last_price_in_quote_units raises) or if the share of
-snapshots with a new trade is implausible in any file, so that a full run never starts on mismeasured trades."""
+snapshots with a new trade is implausible in any file, so that a full run never starts on mismeasured trades. Only the
+files of the sample period [start_date, end_date) are checked: the pipeline reads no other file."""
 import argparse
 import glob
 import sys
@@ -12,12 +13,17 @@ from model.lab import last_price_in_quote_units, MAX_TRADE_SHARE
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--target_path', type=str, default='../data_centre')
+    parser.add_argument('--start_date', type=str, default='2023-01-01')
+    parser.add_argument('--end_date', type=str, default='2025-07-01', help='excluded')
     parser.add_argument('--rows', type=int, default=500_000, help='rows read per file')
     args = parser.parse_args()
     rows, failed = [], []
     for pair in SYMBOLS:
         files = sorted(glob.glob(f'{args.target_path}/{pair}/*/options/*-*-*'))
-        print(f'[{pair}] {len(files)} chain files', flush=True)
+        outside = [f for f in files if not args.start_date <= f.split('/')[-1][:10] < args.end_date]
+        files = [f for f in files if f not in set(outside)]
+        print(f'[{pair}] {len(files)} chain files in [{args.start_date}, {args.end_date}) '
+              f'({len(outside)} outside the sample, not checked)', flush=True)
         for path in files:
             name = path.split('/')[-1]
             try:
