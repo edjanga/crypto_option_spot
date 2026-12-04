@@ -25,48 +25,53 @@ def n_bars(span: str, freq: str) -> int:
 
 COIN_QUOTE_THRESHOLD = 1e-4     # median mid / underlying below this: the option is quoted in coin (inverse option)
 COIN_TICK = 1e-4                # Deribit tick of coin-quoted options (0.0001; 0.0005 above 0.005 is a multiple of it)
+COIN_QUOTED = ('BTCUSDT', 'ETHUSDT')    # Deribit quotes BTC and ETH options in coin, SOL and BNB options in USDC
+MIN_ON_GRID = .9                # share of last_price / underlying_price on the coin tick grid required for BTC and ETH
+MAX_TRADE_SHARE = .25           # a larger share of snapshots with a new trade is implausible: the run is stopped
 
 
 def last_price_in_quote_units(frame: pl.LazyFrame, label: str = '') -> tuple:
-    """Trade detection on the chain snapshots (Q_13). Returns (frame, new_trade, mode): frame with last_price in the
-    units of mid_price, and new_trade, a boolean expression (on a frame sorted by symbol and timestamp) that is true at
-    the first snapshot where a contract's last traded price changes.
-    For coin-quoted options whose last_price is stored in USD (median last / mid above 100), last_price is converted
-    back to coin by dividing by underlying_price: in USD it moves with the index at every snapshot, and would count a
-    trade at almost every snapshot and compare a USD price with a coin mid-quote. If the converted prices lie on the
-    tick grid (the conversion used underlying_price), they are rounded to it and compared exactly; otherwise a change
-    counts as a trade only above max(half a tick, 0.1% of the previous price), to ignore the conversion noise."""
+    """Trade detection on the chain snapshots (Q_13). Returns (frame, new_trade, previous_mid, mode): frame with the
+    columns _last_q and _mid_q, the last traded price and the mid-quote in the option's quote currency; new_trade, true
+    at the first snapshot where a contract's last traded price changes; previous_mid, the mid-quote of the previous
+    snapshot in the same currency, against which the trade is classified (frame sorted by symbol and timestamp).
+    BTC and ETH options are quoted in coin, but the chain files store their prices in USD, converted at the underlying
+    price of each snapshot: a stored last price moves with the underlying at every snapshot although no trade happened.
+    Their prices are converted back to coin (last price rounded to the tick, which removes the float noise of the
+    conversion) before any comparison; the run stops if fewer than MIN_ON_GRID of the converted last prices lie on the
+    tick grid, i.e., if the files are not stored as assumed. SOL and BNB options, quoted in USDC, are compared as
+    stored."""
+    S = pl.col('underlying_price').cast(pl.Float64)
+    ticks = pl.col('last_price') / S / COIN_TICK
     stats = frame.select(
-        (pl.col('mid_price') / pl.col('underlying_price')).filter(pl.col('mid_price') > 0).median().alias('mid_s'),
-        (pl.col('last_price') / pl.col('mid_price')).filter((pl.col('mid_price') > 0) & (pl.col('last_price') > 0))
-        .median().alias('last_mid')).collect().row(0, named=True)
-    coin = stats['mid_s'] is not None and stats['mid_s'] < COIN_QUOTE_THRESHOLD
-    last_usd = coin and stats['last_mid'] is not None and stats['last_mid'] > 100
-    tolerance = False
-    if last_usd:
-        frame = frame.with_columns((pl.col('last_price') / pl.col('underlying_price')).alias('last_price'))
-        ticks = pl.col('last_price') / COIN_TICK
-        on_grid = frame.select(((ticks - ticks.round()).abs() < 1e-3).filter(pl.col('last_price') > 0).mean()) \
-            .collect().item()
-        if on_grid is not None and on_grid > .9:
-            frame = frame.with_columns((ticks.round() * COIN_TICK).alias('last_price'))
-            mode = f'coin-quoted, last_price in USD: divided by underlying_price and rounded to the tick ' \
-                   f'({100 * on_grid:.1f}% on the grid)'
-        else:
-            tolerance = True
-            mode = f'coin-quoted, last_price in USD: divided by underlying_price, changes below max(half a tick, 0.1%) ' \
-                   f'ignored ({100 * (on_grid or 0):.1f}% on the grid)'
+        pl.col('underlying_name').first().alias('name'),
+        ((ticks - ticks.round()).abs() < 1e-3).filter(pl.col('last_price') > 0).mean().alias('on_grid')
+    ).collect().row(0, named=True)
+    on_grid = stats['on_grid'] if stats['on_grid'] is not None else 0.
+    if stats['name'] in COIN_QUOTED:
+        if on_grid < MIN_ON_GRID:
+            raise ValueError(f'[{label}] only {100 * on_grid:.1f}% of last_price / underlying_price on the coin tick '
+                             f'grid: the {stats["name"]} chain is not stored in USD at the underlying price as assumed')
+        frame = frame.with_columns((ticks.round() * COIN_TICK).alias('_last_q'), (pl.col('mid_price') / S).alias('_mid_q'))
+        mode = f'coin (prices / underlying_price, last price rounded to the tick; {100 * on_grid:.1f}% on the grid)'
     else:
-        mode = 'last_price in the units of mid_price' + (' (coin)' if coin else '')
-    last, previous = pl.col('last_price'), pl.col('last_price').shift().over('symbol')
-    new_trade = last.is_not_null() & previous.is_not_null()
-    if tolerance:
-        new_trade = new_trade & ((last - previous).abs() > pl.max_horizontal(pl.lit(COIN_TICK / 2), 1e-3 * previous.abs()))
-    else:
-        new_trade = new_trade & (last != previous)
+        frame = frame.with_columns(pl.col('last_price').alias('_last_q'), pl.col('mid_price').alias('_mid_q'))
+        mode = f'as stored ({100 * on_grid:.1f}% on the coin tick grid)'
+    # previous non-null values of the contract: some files hold empty rows between snapshots
+    last, previous_last = pl.col('_last_q'), pl.col('_last_q').forward_fill().shift().over('symbol')
+    new_trade = (last.is_not_null() & previous_last.is_not_null() & (last != previous_last)).fill_null(False)
+    previous_mid = pl.col('_mid_q').forward_fill().shift().over('symbol')
     if label:
         print(f'[{label}] trade detection: {mode}', flush=True)
-    return frame, new_trade, mode
+    return frame, new_trade, previous_mid, mode
+
+
+def check_trade_share(snapshots: pl.DataFrame, label: str) -> None:
+    """Prints the share of snapshots with a new trade and stops the run if it is implausible (MAX_TRADE_SHARE)."""
+    share = snapshots.filter(~pl.col('_carry'))['_new_trade'].mean() if snapshots.height else None
+    print(f'[{label}] new trades: {100 * (share or 0):.3f}% of snapshots', flush=True)
+    if share is not None and snapshots.height > 1_000 and share > MAX_TRADE_SHARE:
+        raise ValueError(f'[{label}] {100 * share:.1f}% of snapshots with a new trade: last_price is not a traded price')
 
 
 class FeatureBuilder:
